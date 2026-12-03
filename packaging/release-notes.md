@@ -29,6 +29,10 @@ It opens the setup page in your web browser and shows a small window; click
   time zone by place, EQ, brightness.
 - **Music**: copy MP3 folders, skipping songs already on the stick; folder
   pictures converted when the radio can't show them.
+- **DAB logos** (new in 0.2.0, radios with the DAB module): reads the list of
+  DAB stations the radio puts on the stick, finds each station's logo through
+  RadioDNS, and puts the logos on the stick; drop a picture on a station to use
+  your own. The radio copies them without restarting.
 - **Write**: check what will change, write, eject; asks before taking stations
   off the radio.
 
@@ -39,6 +43,9 @@ restore of a wiped unit from the stick.
 
 - A changed WiFi network replaces one set up from a phone only with radio
   firmware `dc3a8cd` or later (p4-radio `main`).
+- DAB logos need radio firmware `6fc84dd` or later (p4-radio `main`), which
+  writes `radio/dab/services.json` and imports the logos. The country code is
+  assumed to be the UK's (E1); change it on the page elsewhere.
 - The Windows and macOS programs pass all tests on GitHub's machines but have
   not yet been tried by hand; finding the stick, ejecting it and the nearby-WiFi
   list have only run there in tests. Intel Macs are not built.
