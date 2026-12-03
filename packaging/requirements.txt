@@ -2,3 +2,4 @@ pyinstaller>=6.10
 pillow>=10
 tzdata
 certifi
+dnspython

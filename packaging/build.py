@@ -52,6 +52,7 @@ def main():
             "--add-data", f"{os.path.join(ROOT, 'gui', 'index.html')}{sep}gui",
             "--collect-data", "tzdata", "--collect-data", "certifi",
             "--hidden-import", "tzdata", "--hidden-import", "certifi",
+            "--collect-submodules", "dns",           # dnspython: DAB logo lookups (Windows has no resolv.conf)
             "--windowed"]                        # no console: the app shows its own small window
     if sys.platform == "darwin":
         args += ["--name", NAME, "--icon", png, "--osx-bundle-identifier", "org.p4radio.setup"]

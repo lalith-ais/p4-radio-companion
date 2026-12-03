@@ -34,7 +34,7 @@ nearby WiFi networks have only run there in tests. Intel Macs are not built.
 
 ## Setting up the radio, step by step
 
-The page has six steps along the top. The usual order:
+The page has seven steps along the top. The usual order:
 
 1. **USB stick.** Plug a FAT32 stick into the computer; it appears within a
    few seconds. Sticks formatted as exFAT (most of 64 GB and up) or NTFS are
@@ -63,7 +63,14 @@ The page has six steps along the top. The usual order:
    **Copy music from this computer**: pick folders in a folder browser, choose
    the folder on the stick each goes into, **Check**, then **Copy to the
    stick**. See [Music](#music).
-6. **Write.** **Check what will change**, then **Write to the stick**, then
+6. **DAB logos** (optional, radios with the DAB module). The radio writes its list of
+   DAB stations to the stick (`radio/dab/services.json`); with that stick here, **Look up
+   logos** finds each station's logo through RadioDNS (as broadcasters publish them; the
+   UK country code E1 is assumed, change it for another country). Stations that are not
+   registered, often small local ones, show their initials: click one or drop a picture on
+   it to use your own, which always wins. The logos go straight onto the stick; the radio
+   copies them into its memory the next time the stick is in, without restarting.
+7. **Write.** **Check what will change**, then **Write to the stick**, then
    **Eject the stick**. If the write would take stations off the radio (for
    example a new list written over a stick that had others), the page names
    them and asks first.
@@ -100,6 +107,9 @@ radio/1.jpg … N.jpg    logos, 304x304 baseline JPEG, N = station number
 radio/config.txt       timezone (POSIX), eq, brightness
 radio/wifi.txt         network name and password (only when asked for)
 radio/report.txt       written by the radio after each import
+radio/dab/services.json   the radio's DAB stations, written by the radio
+radio/dab/<sid>.jpg    DAB logos, 304x304 baseline JPEG (step 6 or `p4radio.py dab`)
+radio/dab/manual/      your own pictures for DAB stations, <sid>.<any picture type>
 radio/update.txt       written by the radio after a firmware update
 radio/firmware.bin     a firmware update, if you put one there (p4-radio README 7.2)
 music/…                MP3 songs, any folder layout, read in place by the radio
@@ -135,6 +145,7 @@ shows), `--console`. Without a window, stop it with Ctrl+C.
 ./p4radio.py stick /media/$USER/STICK --wifi MyNetwork --timezone Europe/London
 ./p4radio.py music /media/$USER/STICK ~/Music --to favourites
 ./p4radio.py report /media/$USER/STICK         # after the radio has imported the stick
+./p4radio.py dab /media/$USER/STICK            # DAB logos from RadioDNS (--ecc E0 for Germany, --refresh)
 ```
 
 Selections (`test`, `listen`, `set`, `rm`) accept `all`, `3`, `1,4,7-9`, or a

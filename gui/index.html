@@ -193,6 +193,18 @@ h3.card-h { margin: 0 0 6px; font-size: 16px; }
 .fs-item:last-child { border-bottom: 0; }
 .places { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 
+/* dab */
+.dgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 14px; }
+.dsvc { text-align: center; font-size: 13px; }
+.dsvc .thumb { width: 112px; height: 112px; margin: 0 auto 6px; font-size: 26px; position: relative; }
+.dsvc .nm { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dsvc .sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dsvc .why { color: var(--muted); font-size: 11.5px; line-height: 1.3; }
+.dsvc .x { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; border-radius: 50%; border: 0;
+           background: rgba(0,0,0,.55); color: #fff; cursor: pointer; font-size: 12px; display: none; }
+.dsvc .thumb:hover .x { display: block; }
+.tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--soft); color: var(--accent); }
+
 /* player bar */
 #player { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 5;
           background: var(--ink); color: var(--bg); border-radius: 999px; padding: 8px 10px 8px 18px;
@@ -230,7 +242,8 @@ h3.card-h { margin: 0 0 6px; font-size: 16px; }
     <button data-go="stations"><span class="n">3</span>My stations</button>
     <button data-go="settings"><span class="n">4</span>Settings</button>
     <button data-go="music"><span class="n">5</span>Music</button>
-    <button data-go="write"><span class="n">6</span>Write</button>
+    <button data-go="dab"><span class="n">6</span>DAB logos</button>
+    <button data-go="write"><span class="n">7</span>Write</button>
   </nav>
   <span class="saved" id="saved"></span>
 </header>
@@ -334,6 +347,14 @@ h3.card-h { margin: 0 0 6px; font-size: 16px; }
     <div id="musicbox"></div>
   </section>
 
+  <section id="dab">
+    <h2>DAB logos</h2>
+    <p class="lead">Logos for the radio's DAB stations, found through RadioDNS. The radio puts its list of
+      DAB stations on the stick; the logos found here go back on the stick, and the radio shows them
+      next time the stick is in. This works on the stick directly and is separate from writing the stations.</p>
+    <div id="dabbox"></div>
+  </section>
+
   <section id="write">
     <h2>Write to the stick</h2>
     <p class="lead">Check what will change, then write. Only files that are different are written.</p>
@@ -378,6 +399,7 @@ h3.card-h { margin: 0 0 6px; font-size: 16px; }
 </dialog>
 
 <input type="file" id="rowfile" accept="image/*" hidden>
+<input type="file" id="dabfile" accept="image/*" hidden>
 <dialog id="fsdlg" class="fsdlg"><form method="dialog" style="padding:20px 22px">
   <h3 style="margin:0 0 12px">Choose a folder of music</h3>
   <div class="places" id="fsplaces"></div>
@@ -491,6 +513,7 @@ function go(page) {
   if (page === "find") loadCountries();
   if (page === "settings") renderSettings();
   if (page === "music") { renderMusic(); loadMusic(); }
+  if (page === "dab") { renderDab(); loadDab(); }
 }
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => go(b.dataset.go));
 
@@ -1233,16 +1256,111 @@ async function eject() {
   catch (e) { $("ejmsg").textContent = e.message; }
 }
 
+/* ---------- 6. DAB logos ---------- */
+async function loadDab() {
+  if (!S.stick) { S.dab = null; renderDab(); return; }
+  try { S.dab = await api("dab?mount=" + encodeURIComponent(S.stick.mount)); } catch (e) { S.dab = { error: e.message }; }
+  renderDab();
+}
+function dabImg(sid) {
+  return `/dablogo?t=${TOKEN}&mount=${encodeURIComponent(S.stick.mount)}&sid=${sid}&v=${S.dabv || 0}`;
+}
+function dabInitials(n) {
+  return String(n || "?").split(/[\s.\-_]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+}
+function dabJobBlock(j) {
+  if (!j || j.state === "idle") return "";
+  const p = j.progress, pct = p && p.total ? Math.round(100 * p.done / p.total) : 0;
+  const tail = (j.log || []).slice(-8).map(esc).join("\n");
+  if (j.state === "running") return `<div class="bar"><div style="width:${pct}%"></div></div>
+      <div class="row small"><span class="spinner sm"></span><span class="grow muted">${p ? `${p.done} of ${p.total}${p.now ? " · " + esc(p.now) : ""}` : "starting…"}</span>
+      <button class="btn" id="dcancel">Stop</button></div><div class="log">${tail}</div>`;
+  if (j.state === "error") return `<div class="msg bad">${esc(j.error)}</div>`;
+  const c = j.result || {};
+  return `<div class="msg ok">Done: ${c.radiodns || 0} new from RadioDNS, ${c.manual || 0} of your own, ${c.kept || 0} kept,
+      ${c.none || 0} without a logo. Put the stick back in the radio: it copies them without restarting.</div>`;
+}
+function renderDab() {
+  const box = $("dabbox");
+  if (!S.stick) { box.innerHTML = `<div class="card">No stick chosen. <button class="link" onclick="go('stick')">Choose the USB stick</button> first.</div>`; return; }
+  const d = S.dab;
+  if (!d) { box.innerHTML = `<div class="card empty"><span class="spinner"></span></div>`; return; }
+  if (d.error) { box.innerHTML = `<div class="msg bad">${esc(d.error)}</div>`; return; }
+  if (!d.written) {
+    box.innerHTML = `<div class="card"><h3 class="card-h">No DAB list on this stick yet</h3>
+      <ol class="steps-after"><li>Plug the stick into the radio (a radio with the DAB module, firmware from December 2026 on).</li>
+      <li>Wait until the radio has its list of DAB stations (a few seconds after it starts; after a scan, when the scan ends).
+        It writes <code>radio/dab/services.json</code> to the stick.</li>
+      <li>Bring the stick back here and choose it again.</li></ol></div>`;
+    return;
+  }
+  const j = S.djob || { state: "idle" }, busy = j.state === "running";
+  const when = new Date(d.written * 1000).toLocaleString();
+  const cells = d.services.map((v) => {
+    const has = v.source === "radiodns" || v.source === "manual";
+    const why = has ? `<span class="tag">${v.source === "manual" ? "your picture" : "RadioDNS"}</span>`
+                    : esc(v.why || (v.source === "" ? "not looked up yet" : ""));
+    return `<div class="dsvc"><div class="thumb" data-dsid="${v.sid}" title="Click or drop a picture to use your own">
+        ${has ? `<img src="${dabImg(v.sid)}" alt="">` : esc(dabInitials(v.name))}
+        ${has ? `<button class="x" data-dclr="${v.sid}" title="Remove this logo">✕</button>` : ""}</div>
+      <div class="nm" title="${esc(v.names.join(" / "))}">${esc(v.name)}</div>
+      <div class="sub" title="${esc(v.ensembles.join(", "))}">${esc(v.ensembles.join(", "))}</div>
+      <div class="why">${why}</div></div>`;
+  }).join("");
+  box.innerHTML = `<div class="card">
+      <div class="row"><div class="grow"><b>${d.have} of ${d.services.length}</b> DAB stations have a logo.
+        <span class="muted small">List written by the radio ${esc(when)}.</span></div>
+        <label class="small muted" for="decc" title="ECC: E1 = UK, E0 = Germany. The radio does not report it yet.">Country code</label>
+        <input class="t" id="decc" style="width:64px" value="${esc(d.ecc || "E1")}" maxlength="4" ${busy ? "disabled" : ""}>
+        <button class="btn" id="drefresh" ${busy ? "disabled" : ""} title="Ask again for every station, also those that have a logo">Look up all again</button>
+        <button class="btn primary" id="dlook" ${busy ? "disabled" : ""}>Look up logos</button></div>
+      <p class="small muted" style="margin:8px 0 0">Stations not registered with RadioDNS (often small local ones) have no logo there:
+        click a station or drop a picture on it to use your own. Your pictures always win over a lookup.</p>
+      ${dabJobBlock(j)}</div>
+    <div class="card"><div class="dgrid">${cells}</div></div>`;
+  $("dlook").onclick = () => dabLookup(false);
+  $("drefresh").onclick = () => dabLookup(true);
+  const c = $("dcancel"); if (c) c.onclick = async () => { c.disabled = true; try { await api("dab/cancel", {}); } catch (e) { /* ignore */ } };
+  box.querySelectorAll("[data-dsid]").forEach((el) => {
+    el.onclick = (ev) => { if (ev.target.dataset.dclr || busy) return; S.dabFor = el.dataset.dsid; $("dabfile").value = ""; $("dabfile").click(); };
+    if (!busy) dropTarget(el, (f) => dabUpload(el.dataset.dsid, f));
+  });
+  box.querySelectorAll("[data-dclr]").forEach((b) => b.onclick = async (ev) => {
+    ev.stopPropagation();
+    const v = d.services.find((x) => x.sid === b.dataset.dclr);
+    if (!confirm(`Take the logo of ${v ? v.name : "this station"} off the stick?`)) return;
+    try { Object.assign(S.dab, await api("dab/clear", { mount: S.stick.mount, sid: b.dataset.dclr })); S.dabv = Date.now(); renderDab(); }
+    catch (e) { alert(e.message); }
+  });
+}
+async function dabLookup(refresh) {
+  try { S.djob = await api("dab/lookup", { mount: S.stick.mount, refresh, ecc: $("decc").value }); renderDab(); pollDab(); }
+  catch (e) { alert(e.message); }
+}
+async function pollDab() {
+  try { S.djob = await api("dab/job"); } catch (e) { return; }
+  if (S.djob.state === "running") { if (S.page === "dab") renderDab(); setTimeout(pollDab, 1000); return; }
+  S.dabv = Date.now();
+  if (S.page === "dab") await loadDab();
+}
+async function dabUpload(sid, file) {
+  try { Object.assign(S.dab, await api(`dab/upload?mount=${encodeURIComponent(S.stick.mount)}&sid=${sid}`, await file.arrayBuffer(), true));
+        S.dabv = Date.now(); renderDab(); }
+  catch (e) { alert(e.message); }
+}
+$("dabfile").onchange = () => { const f = $("dabfile").files[0]; if (f && S.dabFor) dabUpload(S.dabFor, f); };
+
 /* ---------- start ---------- */
 (async function start() {
   try { take(await api("state")); } catch (e) { document.body.innerHTML = `<main><div class="msg bad">${esc(e.message)}</div></main>`; return; }
   renderList();
   try { S.job = await api("job"); if (S.job.state === "running") pollJob(); } catch (e) { /* ignore */ }
   try { S.mjob = await api("music/job"); if (S.mjob.state === "running") pollMusic(); } catch (e) { /* ignore */ }
+  try { S.djob = await api("dab/job"); if (S.djob.state === "running") pollDab(); } catch (e) { /* ignore */ }
   await pollSticks();
   renderSticks();
   const want = location.hash.slice(1);
-  go(["stick", "find", "stations", "settings", "music", "write"].includes(want) ? want : (S.rows.length && S.stick ? "stations" : "stick"));
+  go(["stick", "find", "stations", "settings", "music", "dab", "write"].includes(want) ? want : (S.rows.length && S.stick ? "stations" : "stick"));
   setInterval(pollSticks, 3000);
 })();
 </script>

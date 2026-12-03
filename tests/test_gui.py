@@ -217,6 +217,72 @@ class TestGui(unittest.TestCase):
         st, err = self.call("/api/logo/url", {"id": two, "url": "file:///etc/passwd"})
         self.assertEqual(st, 400)
 
+    def test_dab_logos(self):
+        """DAB step: the radio's services.json -> RadioDNS (stubbed) -> radio/dab/<sid>.jpg;
+        your own picture wins; clear takes a logo away."""
+        dab = os.path.join(self.radio, "dab")
+        st, v = self.call(f"/api/dab?mount={urllib.parse.quote(self.stick)}")
+        self.assertEqual((st, v["written"]), (200, None))          # no list from the radio yet
+        os.makedirs(dab)
+        with open(os.path.join(dab, "services.json"), "w") as f:
+            json.dump({"radio": "p4-radio test", "services": [
+                {"index": 0, "name": "Heart London", "ensemble": "London 1", "sid": "c460", "eid": "c185", "scids": 0},
+                {"index": 1, "name": "Local One", "ensemble": "Surrey", "sid": "c9ff", "eid": "c0e5", "scids": 0},
+                {"index": 2, "name": "Heart London", "ensemble": "D1", "sid": "c460", "eid": "c1ce", "scids": 0},
+                {"index": 3, "name": "Station Logos", "ensemble": "London 1", "sid": "e1c000d7", "eid": "c185", "scids": 0},
+            ]}, f)
+        asked = []
+
+        def lookup_one(res, si, ecc, sid, eid, scids):
+            asked.append((ecc, sid, eid))
+            return ("http://logos.example/heart.png", "radiodns") if sid == 0xC460 else (None, "not registered with RadioDNS")
+        saved = P.Resolver, P.dab_lookup_one, P._http_get
+        P.Resolver, P.dab_lookup_one = (lambda dns=None: None), lookup_one
+        P._http_get = lambda url, *a, **k: png((220, 0, 40), (600, 600))
+        try:
+            st, v = self.call(f"/api/dab?mount={urllib.parse.quote(self.stick)}")
+            self.assertEqual([x["sid"] for x in v["services"]], ["c460", "c9ff"])   # data service left out
+            self.assertEqual(v["services"][0]["ensembles"], ["London 1", "D1"])
+            self.assertEqual(self.call("/api/dab/lookup", {"mount": self.stick, "ecc": "zz"})[0], 400)
+            st, j = self.call("/api/dab/lookup", {"mount": self.stick, "ecc": "e1"})
+            self.assertEqual(st, 200, j)
+            for _ in range(100):
+                _, j = self.call("/api/dab/job")
+                if j["state"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(j["state"], "done", j)
+            self.assertEqual((j["result"]["radiodns"], j["result"]["none"]), (1, 1))
+            self.assertEqual(asked[0], ("e1", 0xC460, 0xC185))
+            with open(os.path.join(dab, "c460.jpg"), "rb") as f:
+                self.assertTrue(P.logo_ready(f.read(), 304))
+            self.assertFalse(os.path.exists(os.path.join(dab, "c9ff.jpg")))
+            q = f"t={self.app.token}&mount={urllib.parse.quote(self.stick)}"
+            self.assertEqual(self.call(f"/dablogo?{q}&sid=c460", token=False)[0], 200)
+            self.assertEqual(self.call(f"/dablogo?t=wrong&mount={urllib.parse.quote(self.stick)}&sid=c460", token=False)[0], 403)
+            self.assertEqual(self.call(f"/dablogo?{q}&sid=../x", token=False)[0], 404)
+            # a second run asks nothing again: the logo is kept, "none" waits a week
+            asked.clear()
+            self.call("/api/dab/lookup", {"mount": self.stick})
+            for _ in range(100):
+                if self.call("/api/dab/job")[1]["state"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(asked, [])
+            # your own picture for the local station
+            st, v = self.call(f"/api/dab/upload?mount={urllib.parse.quote(self.stick)}&sid=c9ff", raw=png((0, 90, 0)))
+            self.assertEqual(st, 200, v)
+            self.assertEqual({x["sid"]: x["source"] for x in v["services"]}, {"c460": "radiodns", "c9ff": "manual"})
+            self.assertTrue(os.path.exists(os.path.join(dab, "manual", "c9ff.png")))
+            self.assertEqual(self.call(f"/api/dab/upload?mount={urllib.parse.quote(self.stick)}&sid=c9ff",
+                                       raw=b"not a picture")[0], 400)
+            st, v = self.call("/api/dab/clear", {"mount": self.stick, "sid": "c9ff"})
+            self.assertEqual({x["sid"]: x["source"] for x in v["services"]}, {"c460": "radiodns", "c9ff": ""})
+            self.assertFalse(os.path.exists(os.path.join(dab, "c9ff.jpg")))
+            self.assertFalse(os.path.exists(os.path.join(dab, "manual", "c9ff.png")))
+        finally:
+            P.Resolver, P.dab_lookup_one, P._http_get = saved
+
     def test_remove_and_empty_write(self):
         _, s = self.call("/api/stick/load", {"mount": self.stick})
         for r in s["rows"]:

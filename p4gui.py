@@ -630,6 +630,7 @@ class App:
         self.token = secrets.token_urlsafe(16)
         self.job = Job()
         self.music_job = Job()
+        self.dab_job = Job()
         self.allow_folder = allow_folder         # tests: a plain folder may stand in for a stick
         self.port = None
         self.countries = None
@@ -687,6 +688,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, page, "text/html; charset=utf-8")
             if method == "GET" and path.startswith("/logo/"):
                 return self._logo(int(path.rsplit("/", 1)[1]))
+            if method == "GET" and path == "/dablogo":
+                if not secrets.compare_digest(q.get("t", ""), self.app.token):
+                    return self._send(403, {"error": "forbidden"})
+                return self._dab_logo(q.get("mount", ""), q.get("sid", ""))
             if method == "GET" and path == "/preview":
                 if not secrets.compare_digest(q.get("t", ""), self.app.token):
                     return self._send(403, {"error": "forbidden"})
@@ -721,6 +726,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data is None:
             return self._send(404, b"", "image/jpeg")
         self._send(200, data, "image/jpeg", [("Cache-Control", "max-age=3600")])
+
+    def _dab_logo(self, mount, sid):
+        try:
+            mount = self._check_mount(mount)
+            if not re.fullmatch(r"[0-9a-f]{4}", sid):
+                raise ValueError("bad SId")
+            with open(os.path.join(P.dab_dir(mount), sid + ".jpg"), "rb") as f:
+                data = f.read()
+        except (OSError, ValueError):
+            return self._send(404, b"", "image/jpeg")
+        self._send(200, data, "image/jpeg")
 
     def _preview(self, url):
         """Plays a station in the browser through this program, reaching it the
@@ -885,6 +901,73 @@ class Handler(http.server.BaseHTTPRequestHandler):
         P.music_remove(mount, b.get("name", ""))
         return self.api_get_music({"mount": mount})
 
+    # -- DAB logos (radio/dab/ on the stick) ----------------------------
+
+    def api_get_dab(self, q):
+        mount = self._check_mount(q["mount"])
+        return dict(P.dab_view(mount), ecc=self.app.project.cfg.get("dab_ecc", "E1"))
+
+    def api_post_dab_lookup(self, q):
+        b = self._json()
+        mount = self._check_mount(b["mount"])
+        ecc = str(b.get("ecc") or "E1").strip().upper().removeprefix("0X")
+        if not re.fullmatch(r"[0-9A-F]{2}", ecc):
+            raise ValueError("the country code is two letters or digits, such as E1 for the UK")
+        pr = self.app.project
+        with pr.lock:
+            pr.cfg["dab_ecc"] = ecc
+            pr.save()
+        job = self.app.dab_job
+
+        def fn(say):
+            return P.dab_lookup(mount, ecc, bool(b.get("refresh")), log=say,
+                                progress=job.set_progress, cancelled=lambda: job.cancel)
+        job.start("dab", fn)
+        return job.snapshot()
+
+    def api_get_dab_job(self, q):
+        return self.app.dab_job.snapshot()
+
+    def api_post_dab_cancel(self, q):
+        self.app.dab_job.cancel = True
+        return self.app.dab_job.snapshot()
+
+    def _dab_idle(self):
+        if self.app.dab_job.state == "running":
+            raise ValueError("wait until the lookup has finished")
+
+    def _dab_own(self, mount, sid, data):
+        if not re.fullmatch(r"[0-9a-fA-F]{4}", sid or ""):
+            raise ValueError("bad SId")
+        if len(data) > UPLOAD_MAX:
+            raise ValueError("that picture is too big (over 8 MB)")
+        try:
+            P.render_logo_data(data, P.DAB_SIZE, "#000000")
+        except Exception as e:
+            raise ValueError(f"that file is not a picture this program can use ({e})")
+        P.dab_set_manual(mount, sid, data)
+        return P.dab_view(mount)
+
+    def api_post_dab_upload(self, q):
+        mount = self._check_mount(q["mount"])
+        self._dab_idle()
+        return self._dab_own(mount, q.get("sid"), self._body())
+
+    def api_post_dab_url(self, q):
+        b = self._json()
+        mount = self._check_mount(b["mount"])
+        self._dab_idle()
+        return self._dab_own(mount, b.get("sid"), fetch_picture(b.get("url", "").strip()))
+
+    def api_post_dab_clear(self, q):
+        b = self._json()
+        mount = self._check_mount(b["mount"])
+        self._dab_idle()
+        if not re.fullmatch(r"[0-9a-fA-F]{4}", b.get("sid") or ""):
+            raise ValueError("bad SId")
+        P.dab_clear(mount, b["sid"])
+        return P.dab_view(mount)
+
     def api_post_wifi(self, q):
         b = self._json()
         self.app.project.set_wifi(b.get("mode", "keep"), b.get("ssid", ""), b.get("password", ""))
@@ -950,7 +1033,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def api_post_eject(self, q):
         mount = self._check_mount(self._json()["mount"])
-        if self.app.music_job.state == "running" or self.app.job.state == "running":
+        if (self.app.music_job.state == "running" or self.app.job.state == "running"
+                or self.app.dab_job.state == "running"):
             raise ValueError("wait until the copying has finished")
         return {"message": P.eject(mount)}
 
@@ -997,7 +1081,8 @@ def control_window(app, httpd, url):
     row.pack(fill="x")
 
     def quit_():
-        busy = app.music_job.state == "running" or app.job.state == "running"
+        busy = (app.music_job.state == "running" or app.job.state == "running"
+                or app.dab_job.state == "running")
         if busy and not messagebox.askyesno("P4 Radio Setup", "The stick is still being written.\n"
                                             "Quit anyway? The copy stops part-way."):
             return

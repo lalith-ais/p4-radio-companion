@@ -16,6 +16,7 @@ Workflow:
     p4radio.py stick   /media/me/STICK          # write radio/ on the radio's USB stick
     p4radio.py report  /media/me/STICK          # what the radio said after importing it
     p4radio.py music   /media/me/STICK ~/Music/Album   # copy MP3 folders to music/
+    p4radio.py dab     /media/me/STICK          # DAB logos from RadioDNS for radio/dab/
     p4radio.py gui                              # the same in a browser page (p4gui.py)
 
 Standard library only.  Pillow is needed only for logos (`build --logos`, `stick`)
@@ -957,6 +958,12 @@ def render_logo(src, size, bg):
     else:
         with open(os.path.expanduser(src), "rb") as f:
             data = f.read()
+    return render_logo_data(data, size, bg)
+
+
+def render_logo_data(data, size, bg):
+    """Picture bytes (JPEG, PNG, WebP, ICO ...) -> baseline 4:2:0 JPEG bytes, size x size."""
+    from PIL import Image
     if logo_ready(data, size):
         return data                              # already what the radio wants: keep the bytes
     im = Image.open(io.BytesIO(data))
@@ -1982,6 +1989,460 @@ def cmd_report(a):
 
 # --------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# DAB logos (p4-radio docs/radiodns-logos.md): the radio writes
+# radio/dab/services.json; RadioDNS gives each service's logo; we write
+# radio/dab/<sid>.jpg, which the radio's import copies into flash.
+# ---------------------------------------------------------------------------
+
+DAB_SIZE = 304
+DAB_NONE_RETRY_DAYS = 7          # a service without a logo is looked up again after this
+DAB_STATE = "logos-state.json"
+_T_CNAME, _T_SRV = 5, 33
+
+
+def _resolv_conf_server():
+    try:
+        with open("/etc/resolv.conf") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    return parts[1]
+    except OSError:
+        pass
+    return None
+
+
+class MiniDNS:
+    """One DNS question over UDP (TCP when truncated); CNAME and SRV answers only."""
+
+    def __init__(self, server):
+        self.server = server
+
+    @staticmethod
+    def _qname(name):
+        out = b""
+        for label in name.rstrip(".").split("."):
+            out += bytes([len(label)]) + label.encode("ascii")
+        return out + b"\0"
+
+    @staticmethod
+    def _name(msg, off):
+        labels, jumped, end = [], False, off
+        for _ in range(128):
+            n = msg[off]
+            if n == 0:
+                off += 1
+                break
+            if n & 0xC0 == 0xC0:
+                ptr = int.from_bytes(msg[off:off + 2], "big") & 0x3FFF
+                if not jumped:
+                    end = off + 2
+                jumped, off = True, ptr
+                continue
+            labels.append(msg[off + 1:off + 1 + n].decode("ascii", "replace"))
+            off += 1 + n
+        return ".".join(labels), (end if jumped else off)
+
+    def query(self, name, qtype):
+        import random
+        import struct
+        qid = random.randint(0, 0xFFFF)
+        q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + self._qname(name) + struct.pack(">HH", qtype, 1)
+        fam = socket.AF_INET6 if ":" in self.server else socket.AF_INET
+        u = socket.socket(fam, socket.SOCK_DGRAM)
+        u.settimeout(5)
+        try:
+            u.sendto(q, (self.server, 53))
+            msg, _ = u.recvfrom(4096)
+        finally:
+            u.close()
+        if int.from_bytes(msg[2:4], "big") & 0x0200:          # truncated: again over TCP
+            t = socket.create_connection((self.server, 53), timeout=5)
+            try:
+                t.sendall(len(q).to_bytes(2, "big") + q)
+                ln, msg = int.from_bytes(t.recv(2), "big"), b""
+                while len(msg) < ln:
+                    chunk = t.recv(ln - len(msg))
+                    if not chunk:
+                        break
+                    msg += chunk
+            finally:
+                t.close()
+        rid, flags, qd, an = struct.unpack(">HHHH", msg[:8])
+        if rid != qid or flags & 0x000F not in (0, 3):           # 3 = no such name
+            raise OSError(f"DNS error {flags & 0xF} for {name}")
+        off = 12
+        for _ in range(qd):
+            _, off = self._name(msg, off)
+            off += 4
+        out = []
+        for _ in range(an):
+            _, off = self._name(msg, off)
+            rtype, _, _, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+            off += 10
+            if rtype == _T_CNAME and qtype == _T_CNAME:
+                out.append(self._name(msg, off)[0])
+            elif rtype == _T_SRV and qtype == _T_SRV:
+                prio, weight, port = struct.unpack(">HHH", msg[off:off + 6])
+                out.append((prio, weight, port, self._name(msg, off + 6)[0]))
+            off += rdlen
+        return out
+
+
+class Resolver:
+    """CNAME and SRV lookups: dnspython when installed, else MiniDNS on this computer's
+    DNS server (Windows: dnspython is needed, or give --dns)."""
+
+    def __init__(self, server=None):
+        self.dnspython = self.mini = None
+        if server is None:
+            try:
+                import dns.resolver
+                self.dnspython = dns.resolver.Resolver()
+            except Exception:
+                pass
+        if self.dnspython is None:
+            server = server or _resolv_conf_server()
+            if server is None:
+                raise SystemExit("no DNS server found: give one with --dns (or pip install dnspython)")
+            self.mini = MiniDNS(server)
+
+    def _dp(self, name, rtype):
+        import dns.resolver
+        try:
+            return list(self.dnspython.resolve(name, rtype))
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+            return []
+
+    def cname(self, name):
+        if self.dnspython:
+            return [str(r.target).rstrip(".") for r in self._dp(name, "CNAME")]
+        return self.mini.query(name, _T_CNAME)
+
+    def srv(self, name):
+        if self.dnspython:
+            return [(r.priority, r.weight, r.port, str(r.target).rstrip(".")) for r in self._dp(name, "SRV")]
+        return self.mini.query(name, _T_SRV)
+
+
+def _http_get(url, limit=8 * 1024 * 1024, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout, context=tls_context()) as r:   # follows 301/302
+        return r.read(limit)
+
+
+class SIFiles:
+    """Each broadcaster's SI.xml, fetched once per run: bearer id -> its logos."""
+
+    def __init__(self, log=print):
+        self.cache, self.log = {}, log
+
+    def logos_for(self, host, port, bearer):
+        if (host, port) not in self.cache:
+            self.cache[(host, port)] = self._load(host, port)
+        return self.cache[(host, port)].get(bearer)
+
+    def _load(self, host, port):
+        import xml.etree.ElementTree as ET
+        scheme = "https" if port == 443 else "http"
+        url = f"{scheme}://{host if port in (80, 443) else f'{host}:{port}'}/radiodns/spi/3.1/SI.xml"
+        self.log(f"  reading {url}")
+        try:
+            root = ET.fromstring(_http_get(url, 32 * 1024 * 1024))
+        except Exception as e:
+            self.log(f"  could not read it: {e}")
+            return {}
+        local = lambda tag: tag.rsplit("}", 1)[-1]          # noqa: E731
+        table = {}
+        for svc in root.iter():
+            if local(svc.tag) != "service":
+                continue
+            logos = []
+            for m in svc.iter():
+                if local(m.tag) == "multimedia" and m.get("url"):
+                    try:
+                        w, h = int(m.get("width", 0)), int(m.get("height", 0))
+                    except ValueError:
+                        w = h = 0
+                    logos.append((w, h, m.get("url")))
+            for b in svc.iter():
+                if local(b.tag) == "bearer" and b.get("id"):
+                    table[b.get("id").lower()] = logos
+        return table
+
+
+def dab_pick_logo(logos):
+    """Smallest square of at least DAB_SIZE px (600 x 600 in practice), else the largest square,
+    else the largest of any shape."""
+    square = [l for l in logos if l[0] and l[0] == l[1]]
+    big = sorted((l for l in square if l[0] >= DAB_SIZE), key=lambda l: l[0])
+    if big:
+        return big[0]
+    if square:
+        return max(square, key=lambda l: l[0])
+    return max(logos, key=lambda l: l[0] * l[1]) if logos else None
+
+
+def dab_lookup_one(res, si, ecc, sid, eid, scids):
+    """The RadioDNS chain for one bearer (docs/radiodns-logos.md section 1).
+    Returns (logo url or None, reason)."""
+    gcc = f"{sid:04x}"[0] + ecc                   # first hex digit of the SId + the ECC: c + e1
+    fqdn = f"{scids:x}.{sid:04x}.{eid:04x}.{gcc}.dab.radiodns.org"
+    try:
+        cn = res.cname(fqdn)
+    except OSError as e:
+        return None, f"DNS: {e}"
+    if not cn:
+        return None, "not registered with RadioDNS"
+    srv = []
+    for name in ("_radiospi._tcp", "_radioepg._tcp"):
+        try:
+            srv = res.srv(f"{name}.{cn[0]}")
+        except OSError:
+            srv = []
+        if srv:
+            break
+    if not srv:
+        return None, f"{cn[0]} has no SPI server"
+    _, _, port, host = sorted(srv)[0]
+    logos = si.logos_for(host, port, f"dab:{gcc}.{eid:04x}.{sid:04x}.{scids:x}")
+    if logos is None:
+        return None, f"registered, but not in {host}'s list"
+    best = dab_pick_logo(logos)
+    if best is None:
+        return None, "registered, but no logo given"
+    return best[2], "radiodns"
+
+
+def dab_dir(root):
+    """radio/dab on the stick at root (root may also be radio/ or radio/dab itself)."""
+    for cand in (os.path.join(root, "radio", "dab"), os.path.join(root, "dab"), root):
+        if os.path.isfile(os.path.join(cand, "services.json")):
+            return cand
+    return os.path.join(root, "radio", "dab")
+
+
+def dab_services(root):
+    """{sid: {names, ensembles, bearers}} for the audio services in services.json
+    (data services have 32-bit SIds and are left out), and when the radio wrote it."""
+    d = dab_dir(root)
+    path = os.path.join(d, "services.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            listing = json.load(f)
+        written = os.path.getmtime(path)
+    except (OSError, ValueError):
+        return {}, None
+    out = {}
+    for s in listing.get("services", []):
+        try:
+            sid, eid = int(s["sid"], 16), int(s["eid"], 16)
+        except (KeyError, ValueError):
+            continue
+        if sid == 0 or sid > 0xFFFF:
+            continue
+        e = out.setdefault(sid, {"names": [], "ensembles": [], "bearers": []})
+        if s.get("name") and s["name"] not in e["names"]:
+            e["names"].append(s["name"])
+        if s.get("ensemble") and s["ensemble"] not in e["ensembles"]:
+            e["ensembles"].append(s["ensemble"])
+        e["bearers"].append((eid, int(s.get("scids", 0))))
+    return out, written
+
+
+def dab_state(root):
+    try:
+        with open(os.path.join(dab_dir(root), DAB_STATE), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _dab_write(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _dab_save_state(root, state):
+    _dab_write(os.path.join(dab_dir(root), DAB_STATE), json.dumps(state, indent=1, sort_keys=True).encode())
+
+
+def _dab_manual(d):
+    """{sid: path} of the pictures in radio/dab/manual/ (named <sid>.<anything>)."""
+    out, md = {}, os.path.join(d, "manual")
+    if os.path.isdir(md):
+        for name in sorted(os.listdir(md)):
+            try:
+                out[int(os.path.splitext(name)[0], 16)] = os.path.join(md, name)
+            except ValueError:
+                pass
+    return out
+
+
+def dab_view(root):
+    """What the page shows: one entry per service, with its logo source or why it has none."""
+    services, written = dab_services(root)
+    state = dab_state(root)
+    d = dab_dir(root)
+    items = []
+    for sid, info in services.items():
+        st = state.get(f"{sid:04x}", {})
+        has = os.path.exists(os.path.join(d, f"{sid:04x}.jpg"))
+        items.append({"sid": f"{sid:04x}", "name": info["names"][0] if info["names"] else "?",
+                      "names": info["names"], "ensembles": info["ensembles"],
+                      "source": st.get("source", "") if has else ("none" if st else ""),
+                      "why": st.get("why", ""), "checked": st.get("checked", "")})
+    items.sort(key=lambda i: i["name"].lower())
+    return {"services": items, "written": written,
+            "have": sum(1 for i in items if i["source"] in ("radiodns", "manual"))}
+
+
+def dab_lookup(root, ecc="e1", refresh=False, dns=None, bg="#000000", log=print,
+               progress=None, cancelled=lambda: False):
+    """Fills radio/dab/<sid>.jpg for every service in services.json.  A manual picture
+    (radio/dab/manual/<sid>.*) always wins; a logo found before is kept unless refresh;
+    a service without one is asked again after DAB_NONE_RETRY_DAYS.  Returns the counts."""
+    d = dab_dir(root)
+    services, written = dab_services(root)
+    if written is None:
+        raise SystemExit("no radio/dab/services.json on the stick: put the stick in the radio "
+                         "while it has its DAB list, then bring it back")
+    ecc = ecc.lower().removeprefix("0x")
+    if not re.fullmatch(r"[0-9a-f]{2}", ecc):
+        raise SystemExit("the country code (ECC) is two hex digits, e.g. E1 for the UK")
+    state, manual = dab_state(root), _dab_manual(d)
+    res, si = Resolver(dns), SIFiles(log)
+    now = dt.datetime.now()
+    stamp = now.isoformat(timespec="seconds")
+    counts = {"radiodns": 0, "manual": 0, "kept": 0, "none": 0}
+    for n, sid in enumerate(sorted(services), 1):
+        if cancelled():
+            log("stopped")
+            break
+        key, info = f"{sid:04x}", services[sid]
+        label = info["names"][0] if info["names"] else "?"
+        if progress:
+            progress(n - 1, len(services), label)
+        out = os.path.join(d, key + ".jpg")
+        st = state.get(key, {})
+        if sid in manual:
+            mtime = os.path.getmtime(manual[sid])
+            if st.get("source") != "manual" or st.get("mtime") != mtime or not os.path.exists(out):
+                try:
+                    with open(manual[sid], "rb") as f:
+                        _dab_write(out, render_logo_data(f.read(), DAB_SIZE, bg))
+                    log(f"{key} {label}: your picture")
+                except Exception as e:
+                    log(f"{key} {label}: your picture can't be used ({e})")
+                    continue
+            state[key] = {"source": "manual", "mtime": mtime, "checked": stamp}
+            counts["manual"] += 1
+            continue
+        if os.path.exists(out) and not st:          # a <sid>.jpg put there by hand: keep it
+            state[key] = {"source": "manual", "why": "placed by hand", "checked": stamp}
+            counts["manual"] += 1
+            continue
+        if not refresh and st.get("source") == "radiodns" and os.path.exists(out):
+            counts["kept"] += 1
+            continue
+        if not refresh and st.get("source") == "none":
+            try:
+                if (now - dt.datetime.fromisoformat(st["checked"])).days < DAB_NONE_RETRY_DAYS:
+                    counts["none"] += 1
+                    continue
+            except (KeyError, ValueError):
+                pass
+        url, why = None, "no ensemble known"
+        for eid, scids in info["bearers"]:
+            url, why = dab_lookup_one(res, si, ecc, sid, eid, scids)
+            if url:
+                break
+        if url:
+            try:
+                _dab_write(out, render_logo_data(_http_get(url), DAB_SIZE, bg))
+                state[key] = {"source": "radiodns", "url": url, "checked": stamp}
+                counts["radiodns"] += 1
+                log(f"{key} {label}: logo found")
+                continue
+            except Exception as e:
+                why = f"logo download failed ({e})"
+        if st.get("source") == "radiodns" and os.path.exists(out):
+            counts["kept"] += 1                     # failed this time: keep the old one
+            log(f"{key} {label}: {why}; the logo found before is kept")
+            continue
+        state[key] = {"source": "none", "why": why, "checked": stamp}
+        counts["none"] += 1
+        log(f"{key} {label}: {why}")
+    # A manual picture that was taken away: its logo goes, and the next run looks it up.
+    for key, st in list(state.items()):
+        if st.get("source") == "manual" and st.get("mtime") and int(key, 16) not in manual:
+            del state[key]
+            try:
+                os.remove(os.path.join(d, key + ".jpg"))
+            except OSError:
+                pass
+    if progress:
+        progress(len(services), len(services), "")
+    _dab_save_state(root, state)
+    return counts
+
+
+def dab_set_manual(root, sid, data, bg="#000000"):
+    """Your own picture for a service: kept as radio/dab/manual/<sid>.<ext> (it wins over
+    any lookup) and made into radio/dab/<sid>.jpg at once."""
+    from PIL import Image
+    d = dab_dir(root)
+    sid = int(sid, 16) if isinstance(sid, str) else sid
+    jpg = render_logo_data(data, DAB_SIZE, bg)            # raises if it is not a usable picture
+    try:
+        ext = (Image.open(io.BytesIO(data)).format or "jpg").lower().replace("jpeg", "jpg")
+    except Exception:
+        ext = "jpg"
+    md = os.path.join(d, "manual")
+    os.makedirs(md, exist_ok=True)
+    for old in _dab_manual(d).items():
+        if old[0] == sid:
+            os.remove(old[1])
+    src = os.path.join(md, f"{sid:04x}.{ext}")
+    _dab_write(src, data)
+    _dab_write(os.path.join(d, f"{sid:04x}.jpg"), jpg)
+    state = dab_state(root)
+    state[f"{sid:04x}"] = {"source": "manual", "mtime": os.path.getmtime(src),
+                           "checked": dt.datetime.now().isoformat(timespec="seconds")}
+    _dab_save_state(root, state)
+
+
+def dab_clear(root, sid):
+    """Takes a service's logo off the stick (and your picture for it); the next lookup
+    tries RadioDNS again."""
+    d = dab_dir(root)
+    sid = int(sid, 16) if isinstance(sid, str) else sid
+    for s, path in _dab_manual(d).items():
+        if s == sid:
+            os.remove(path)
+    try:
+        os.remove(os.path.join(d, f"{sid:04x}.jpg"))
+    except OSError:
+        pass
+    state = dab_state(root)
+    state.pop(f"{sid:04x}", None)
+    _dab_save_state(root, state)
+
+
+def cmd_dab(a):
+    counts = dab_lookup(a.mount, a.ecc, a.refresh, a.dns, a.bg)
+    v = dab_view(a.mount)
+    print(f"\n{v['have']} of {len(v['services'])} DAB services have a logo "
+          f"({counts['radiodns']} new from RadioDNS, {counts['manual']} yours, {counts['kept']} kept, "
+          f"{counts['none']} without one)")
+    print("Put the stick back in the radio: it copies the logos without restarting.")
+
+
 def main():
     if sys.argv[1:2] == ["gui"]:                # the configurator page (p4gui.py)
         import p4gui
@@ -2075,6 +2536,14 @@ def main():
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--force", action="store_true", help="allow a plain folder instead of a stick")
     s.set_defaults(fn=cmd_music)
+
+    s = sp.add_parser("dab", help="DAB logos: look up the services the radio listed (radio/dab/) in RadioDNS")
+    s.add_argument("mount")
+    s.add_argument("--ecc", default="e1", help="country code (ECC), hex: E1 = UK (default), E0 = Germany")
+    s.add_argument("--refresh", action="store_true", help="look up every service again")
+    s.add_argument("--dns", help="DNS server to ask (default: this computer's)")
+    s.add_argument("--bg", default="#000000", help="colour behind transparent logos")
+    s.set_defaults(fn=cmd_dab)
 
     s = sp.add_parser("report", help="show the radio's report.txt / update.txt from a stick")
     s.add_argument("mount")
