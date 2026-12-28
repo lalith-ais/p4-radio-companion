@@ -61,7 +61,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     due = t0 + (sent - burst) / bps
                     d = due - time.monotonic()
                     if d > 0: time.sleep(d)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     def do_GET(self):
