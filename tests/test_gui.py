@@ -447,6 +447,58 @@ class TestGui(unittest.TestCase):
         self.write(dry=False)
         self.assertEqual(FwParser.run(self.radio)["W"], ("Cafe", ""))
 
+    def test_name_jellyfin_and_fm(self):
+        with open(os.path.join(self.radio, "config.txt"), "a") as f:
+            f.write("name = By Hand\n")
+        self.call("/api/rows/add", {"name": "One", "url": "https://a.example/one"})
+        st, s = self.call("/api/settings", {"eq": "voice", "name": "", "jellyfin": "", "fm_deemphasis": ""})
+        self.assertEqual(s["settings"], {"eq": "voice"})
+        self.write(dry=False, allow_drop=True)
+        self.assertEqual(FwParser.run(self.radio)["C"], {"eq": "voice", "name": "By Hand"})   # never loaded: kept
+
+        self.call("/api/stick/load", {"mount": self.stick})
+        st, s = self.call("/api/settings", {"name": " Ruwan's Radio ", "jellyfin": "http://10.0.0.2:8096",
+                                            "fm_deemphasis": "75"})
+        self.assertEqual(s["settings"], {"name": "Ruwan's Radio", "jellyfin": "http://10.0.0.2:8096",
+                                         "fm_deemphasis": 75})
+        self.write(dry=False)
+        self.assertEqual(FwParser.run(self.radio)["C"], {"name": "Ruwan's Radio", "fm_deemphasis": "75",
+                                                         "jellyfin": "http://10.0.0.2:8096"})
+        st, err = self.call("/api/settings", {"jellyfin": "nas"})
+        self.assertEqual(st, 400)
+        self.assertIn("SERVER:8096", err["error"])
+        self.call("/api/settings", {"name": "", "jellyfin": "http://10.0.0.2:8096", "fm_deemphasis": 75})
+        self.write(dry=False)
+        self.assertNotIn("name", FwParser.run(self.radio)["C"])                    # emptied on the page: gone
+
+    def test_splash(self):
+        path = os.path.join(self.radio, "splash.jpg")
+        self.call("/api/stick/load", {"mount": self.stick})
+        _, s = self.call("/api/state")
+        self.assertEqual(s["splash"], "")
+        self.assertEqual(self.call("/splash")[0], 404)
+        self.assertEqual(self.call("/api/splash/upload", raw=b"hello")[0], 400)
+        st, s = self.call("/api/splash/upload", raw=png((9, 90, 200), (1600, 1200)))
+        self.assertTrue(s["splash"])
+        st, shown = self.call("/splash")
+        self.write(dry=False)
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertEqual(shown, data)                                 # the page shows what is written
+        self.assertEqual(Image.open(io.BytesIO(data)).size, (640, 480))
+        self.assertEqual(self.write(dry=True)["changed"], [])
+
+        st, s = self.call("/api/splash/clear", {})
+        self.assertEqual(s["splash"], "")
+        with open(path, "wb") as f:                                   # a stick that brings its own
+            f.write(data)
+        st, s = self.call("/api/stick/load", {"mount": self.stick})
+        _, s = self.call("/api/state")
+        self.assertTrue(s["splash"])
+        self.call("/api/splash/clear", {})
+        self.write(dry=False)
+        self.assertFalse(os.path.exists(path))
+
     def test_nearby_wifi_parsing(self):
         out = ("no:oki2g4:2412 MHz:87\nno:guest:5180 MHz:74\nyes:AX6000:5180 MHz:65\n"
                "no:Both:2437 MHz:40\nno:Both:5500 MHz:60\nno:a\\:b:2462 MHz:10\nno::2412 MHz:50\n")

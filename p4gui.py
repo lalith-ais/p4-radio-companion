@@ -185,12 +185,12 @@ def nearby_wifi():
 
 
 def browse(path=""):
-    """Folders on this computer for the music picker -> {path, parent, dirs, mp3, places}."""
+    """Folders on this computer for the music picker -> {path, parent, dirs, songs, places}."""
     home = os.path.expanduser("~")
     path = os.path.realpath(os.path.expanduser(path or home))
     if not os.path.isdir(path):
         raise ValueError("that folder is not there")
-    dirs, mp3 = [], 0
+    dirs, songs = [], 0
     try:
         names = sorted(os.listdir(path), key=str.lower)
     except OSError as e:
@@ -201,8 +201,8 @@ def browse(path=""):
         full = os.path.join(path, n)
         if os.path.isdir(full):
             dirs.append({"name": n, "path": full})
-        elif n.lower().endswith(".mp3"):
-            mp3 += 1
+        elif n.lower().endswith(P.SONGS):
+            songs += 1
     places = [{"name": "Home", "path": home}]
     for name in ("Music", "Desktop", "Downloads", "Documents"):
         if os.path.isdir(os.path.join(home, name)):
@@ -213,7 +213,7 @@ def browse(path=""):
         places += [{"name": f"{chr(65 + i)}:", "path": f"{chr(65 + i)}:\\"}
                    for i in range(26) if mask & (1 << i)]
     parent = os.path.dirname(path)
-    return {"path": path, "parent": parent if parent != path else "", "dirs": dirs, "mp3": mp3,
+    return {"path": path, "parent": parent if parent != path else "", "dirs": dirs, "songs": songs,
             "places": places}
 
 
@@ -346,7 +346,9 @@ class Project:
                          "logo": bool(r["logo"]),
                          "logo_v": hashlib.sha1(r["logo"].encode()).hexdigest()[:8] if r["logo"] else ""})
         w = self.wifi
+        splash = self.cfg.get("splash") or ""
         return {"project": self.dir, "rows": rows, "settings": self.cfg.get("settings", {}),
+                "splash": hashlib.sha1(splash.encode()).hexdigest()[:8] if splash else "",
                 "wifi": {"mode": w["mode"], "ssid": w["ssid"], "has_password": bool(w["password"])},
                 "limits": {"name": P.FW_NAME_MAX, "name_warn": P.NAME_WARN,
                            "stations": P.FW_STATIONS_MAX}}
@@ -418,8 +420,25 @@ class Project:
                 self._give_id(r)
             if info["settings"]:
                 self.cfg["settings"] = info["settings"]
+            if info["splash"]:
+                try:
+                    with open(info["splash"], "rb") as f:
+                        P.keep_splash(self.cfg, f.read(), self.logo_dir)
+                except (OSError, ValueError):
+                    pass                         # damaged: the stick's file is left as it is
             self.save()
             return added
+
+    def set_splash(self, data):
+        """The start-up picture; b"" takes it away (from the stick too)."""
+        if len(data) > UPLOAD_MAX:
+            raise ValueError("that picture is too big (over 8 MB)")
+        with self.lock:
+            if data:
+                P.keep_splash(self.cfg, data, self.logo_dir)
+            else:
+                self.cfg["splash"] = ""
+            self.save()
 
     def music_sources(self):
         return [dict(zip(("path", "dest"), P.music_source(x))) for x in self.cfg.get("music_sources", [])]
@@ -446,7 +465,8 @@ class Project:
             self.wifi = {"mode": mode, "ssid": ssid if mode == "set" else self.wifi["ssid"],
                          "password": password if mode == "set" else ""}
 
-    def set_settings(self, tz_name=None, eq=None, brightness=None, timezone=None):
+    def set_settings(self, tz_name=None, eq=None, brightness=None, timezone=None,
+                     name=None, jellyfin=None, fm_deemphasis=None):
         """None = leave the radio's own value (the line is left out of config.txt).
         tz_name is a zone such as Europe/London; timezone a POSIX string as read
         from a stick (kept as it is when no zone name is known for it)."""
@@ -460,6 +480,11 @@ class Project:
             new["eq"] = eq
         if brightness not in (None, ""):
             new["brightness"] = int(brightness)
+        old = self.cfg.get("settings", {})
+        for key, value in (("name", str(name or "").strip()), ("jellyfin", str(jellyfin or "").strip()),
+                           ("fm_deemphasis", int(fm_deemphasis) if fm_deemphasis else "")):
+            if value or key in old:              # emptied here: "" takes the line off the stick;
+                new[key] = value                 # never set here: a line on the stick is left alone
         P.config_text(new)                       # raises ValueError with a plain reason
         with self.lock:
             self.cfg["settings"] = new
@@ -604,6 +629,7 @@ def write_job(project, mount, dry_run, allow_folder=False):
         with project.lock:
             rows = [dict(r) for r in project.on_radio()]
             settings = dict(project.cfg.get("settings", {}))
+            splash = P.load_splash(project.cfg)
             w = dict(project.wifi)
         if not rows:
             raise SystemExit("no stations are switched on for the radio")
@@ -611,7 +637,7 @@ def write_job(project, mount, dry_run, allow_folder=False):
         logos = P.write_logos(rows, LOGO_SIZE, "#000000", log=say,
                               render=lambda src, size, bg: project.render(src, size))
         say("writing" if not dry_run else "comparing with the stick")
-        res = P.write_stick(mount, rows, settings=settings, logos=logos,
+        res = P.write_stick(mount, rows, settings=settings, logos=logos, splash=splash,
                             wifi=(w["ssid"], w["password"]) if w["mode"] == "set" else None,
                             wifi_remove=w["mode"] == "remove",
                             project=() if dry_run else (project.lib, project.cfg_path),
@@ -688,6 +714,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, page, "text/html; charset=utf-8")
             if method == "GET" and path.startswith("/logo/"):
                 return self._logo(int(path.rsplit("/", 1)[1]))
+            if method == "GET" and path == "/splash":
+                data = P.load_splash(self.app.project.cfg)
+                return self._send(200 if data else 404, data or b"", "image/jpeg")
             if method == "GET" and path == "/dablogo":
                 if not secrets.compare_digest(q.get("t", ""), self.app.token):
                     return self._send(403, {"error": "forbidden"})
@@ -978,7 +1007,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def api_post_settings(self, q):
         b = self._json()
-        self.app.project.set_settings(b.get("tz_name"), b.get("eq"), b.get("brightness"), b.get("timezone"))
+        self.app.project.set_settings(b.get("tz_name"), b.get("eq"), b.get("brightness"), b.get("timezone"),
+                                      b.get("name"), b.get("jellyfin"), b.get("fm_deemphasis"))
         return self.app.project.view()
 
     def api_get_timezones(self, q):
@@ -997,6 +1027,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def api_post_rows_remove(self, q):
         self.app.project.remove(int(self._json()["id"]))
+        return self.app.project.view()
+
+    def api_post_splash_upload(self, q):
+        data = self._body()
+        if not data:
+            raise ValueError("that file is empty")
+        self.app.project.set_splash(data)
+        return self.app.project.view()
+
+    def api_post_splash_clear(self, q):
+        self.app.project.set_splash(b"")
         return self.app.project.view()
 
     def api_post_logo_upload(self, q):

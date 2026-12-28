@@ -49,7 +49,7 @@ if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
     else:
         os.environ.pop("LD_LIBRARY_PATH", None)
 
-VERSION = "0.1"
+VERSION = "0.3.0"
 UA = f"p4radio-companion/{VERSION}"
 LIB_DEFAULT = "library.csv"
 CFG_DEFAULT = "p4radio.json"
@@ -73,7 +73,11 @@ FW_STATIONS_MAX = 255
 FW_SSID_MAX = 32
 FW_PASS_MAX = 63
 FW_TZ_MAX = 63
-FW_LOGO_MAX = 256 * 1024
+FW_LOGO_MAX = 256 * 1024    # a station logo or splash.jpg
+FW_RADIO_NAME_MAX = 40    # bytes of UTF-8: "name" in config.txt
+FW_CONFIG_VALUE_MAX = 63
+FW_CONFIG_FILE_MAX = 4 * 1024
+FW_SPLASH_SIZE = (800, 480)
 EQ_PRESETS = ("flat", "bass", "treble", "acoustic", "live", "voice", "classical", "loudness")
 
 
@@ -674,6 +678,13 @@ def cmd_import(a):
         save_lib(a.library, rows)
         if info["settings"]:
             cfg["settings"] = info["settings"]
+        if info["splash"]:
+            try:
+                with open(info["splash"], "rb") as f:
+                    keep_splash(cfg, f.read(), logo_dir)
+            except ValueError as e:
+                print(f"  radio/{os.path.basename(info['splash'])} not imported: {e}")
+        if info["settings"] or info["splash"]:
             save_cfg(a.config, cfg)
         print(f"imported {added} stations and {len(info['logos'])} logos from {root} "
               f"({len(rows)} total); settings: {info['settings'] or 'none'}")
@@ -1191,9 +1202,40 @@ def tz_posix(value):
                      "like GMT0BST,M3.5.0/1,M10.5.0)")
 
 
-def config_text(settings):
-    """config.txt from {'timezone','eq','brightness'} (any may be missing)."""
-    lines = ["# P4 Radio settings, written by p4radio"]
+CONFIG_HEADER = "# P4 Radio settings, written by p4radio"
+
+
+def radio_name(name):
+    """The start-up screen's title, or raise ValueError with a plain reason."""
+    n = name.strip()
+    if not n.isprintable() or "#" in n:
+        raise ValueError("the radio's name can't contain '#' or line breaks")
+    if fw_bytes(n) > FW_RADIO_NAME_MAX:
+        raise ValueError(f"the radio's name is longer than {FW_RADIO_NAME_MAX} bytes "
+                         "(accented letters count as two)")
+    return n
+
+
+def jellyfin_server(value):
+    """'auto' or the server's address as the radio takes it, or raise ValueError."""
+    v = value.strip()
+    if v.lower() == "auto":
+        return "auto"
+    if not re.fullmatch(r"https?://[^\s#]+", v, re.I):
+        raise ValueError("the Jellyfin server must be http://SERVER:8096 or auto")
+    if fw_bytes(v) > FW_CONFIG_VALUE_MAX:
+        raise ValueError(f"the Jellyfin address is longer than {FW_CONFIG_VALUE_MAX} bytes")
+    return v
+
+
+def config_text(settings, old=""):
+    """config.txt from {'timezone','eq','brightness','name','jellyfin','fm_deemphasis'}
+    (any may be missing).  old: the file now on the stick; its comments and the
+    settings not given here are kept, so nothing written by hand is lost.  An
+    empty name, jellyfin or fm_deemphasis takes that line off; a missing
+    timezone, eq or brightness does too.
+    -> the text, "" when no setting is left, None when there is nothing to change."""
+    lines = []
     tz = settings.get("timezone")
     if tz:
         if not tz_valid(tz):
@@ -1209,7 +1251,67 @@ def config_text(settings):
         if not 20 <= int(br) <= 100:
             raise ValueError("brightness must be 20 to 100")
         lines.append(f"brightness = {int(br)}")
-    return "\n".join(lines) + "\n" if len(lines) > 1 else None
+    if settings.get("name"):
+        lines.append(f"name = {radio_name(settings['name'])}")
+    if settings.get("jellyfin"):
+        lines.append(f"jellyfin = {jellyfin_server(settings['jellyfin'])}")
+    fm = settings.get("fm_deemphasis")
+    if fm not in (None, ""):
+        if str(fm) not in ("50", "75"):
+            raise ValueError("fm_deemphasis must be 50 (Europe) or 75 (USA)")
+        lines.append(f"fm_deemphasis = {fm}")
+    given = [k for k in ("name", "jellyfin", "fm_deemphasis") if settings.get(k) is not None]
+    if not lines and not given:
+        return None
+
+    ours = {"timezone", "eq", "brightness", *given}
+    comments = []
+    for ln in old.splitlines():
+        ln = ln.rstrip()
+        key, is_set, _ = ln.split("#", 1)[0].partition("=")
+        if is_set:
+            if key.strip().lower() not in ours:
+                lines.append(ln)
+        elif ln.strip() and ln != CONFIG_HEADER:
+            comments.append(ln)
+    if not lines:
+        return ""
+
+    def text():
+        return "\n".join([CONFIG_HEADER] + comments + lines) + "\n"
+    while comments and fw_bytes(text()) > FW_CONFIG_FILE_MAX:
+        comments.pop()                           # the radio refuses a larger file
+    return text()
+
+
+def is_splash_name(name):
+    """The start-up picture (as is_splash_name() in the firmware's storage.c)."""
+    return name.lower() in ("splash.jpg", "splash.jpeg")
+
+
+def render_splash(data):
+    """A picture as the radio's start-up screen takes it: baseline JPEG, at most
+    800 x 480 (its shape is kept, small ones are not enlarged) and 256 KB.  One
+    that already fits is returned as it is.  Raises ValueError."""
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+            if (jpeg_problem(data) is None and len(data) <= FW_LOGO_MAX and w <= FW_SPLASH_SIZE[0]
+                    and h <= FW_SPLASH_SIZE[1] and im.getexif().get(0x0112, 1) == 1):
+                return data
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+            im.thumbnail(FW_SPLASH_SIZE, Image.LANCZOS)
+            flat = Image.new("RGB", im.size, (0, 0, 0))      # the screen's own background
+            flat.paste(im, mask=im.getchannel("A"))
+    except Exception as e:
+        raise ValueError(f"that file is not a picture this program can use ({e})")
+    for quality in range(90, 10, -10):
+        buf = io.BytesIO()
+        flat.save(buf, "JPEG", quality=quality, progressive=False, subsampling=2)
+        if buf.tell() <= FW_LOGO_MAX:
+            break
+    return buf.getvalue()
 
 
 def _mount_of(path):
@@ -1282,13 +1384,14 @@ def _write_if_changed(path, data, dry_run):
 
 
 def write_stick(root, out_rows, settings=None, wifi=None, wifi_remove=False, logos=None,
-                project=(), dry_run=False, log=print):
+                splash=None, project=(), dry_run=False, log=print):
     """Writes the radio/ folder of a stick.
 
     out_rows   stations in radio order (see pick_rows)
-    settings   {'timezone','eq','brightness'} for config.txt (None: leave config.txt)
+    settings   see config_text (None: leave config.txt)
     wifi       (ssid, password) to write wifi.txt; None leaves it as it is
     logos      {station number: jpeg bytes} from write_logos, None leaves logos as they are
+    splash     start-up picture from render_splash, b"" takes it off, None leaves it
     project    local files copied to p4radio/ on the stick (library, config)
     Returns {'stations': n, 'logos': n, 'changed': [...], 'notes': [...]}.
     """
@@ -1313,9 +1416,14 @@ def write_stick(root, out_rows, settings=None, wifi=None, wifi_remove=False, log
     put("stations.txt", text.encode("utf-8"))
 
     if settings is not None:
-        ct = config_text(settings)
+        cpath = os.path.join(rdir, "config.txt")
+        ct = config_text(settings, _read_config(cpath))
         if ct:
             put("config.txt", ct.encode("utf-8"))
+        elif ct == "" and os.path.exists(cpath):
+            if not dry_run:
+                os.remove(cpath)
+            changed.append("config.txt (removed)")
 
     wpath = os.path.join(rdir, "wifi.txt")
     if wifi is not None:
@@ -1350,9 +1458,19 @@ def write_stick(root, out_rows, settings=None, wifi=None, wifi_remove=False, log
         if not by_station:
             notes.append("no logos on the stick: the radio keeps the logos it already has")
 
+    if splash is not None:
+        for f in (os.listdir(rdir) if os.path.isdir(rdir) else []):
+            # splash.jpeg next to a new splash.jpg would be a second start-up picture
+            if is_splash_name(f) and (not splash or f.lower() != "splash.jpg"):
+                if not dry_run:
+                    os.remove(os.path.join(rdir, f))
+                changed.append(f"{f} (removed)")
+        if splash:
+            put("splash.jpg", splash)
+
     for f in (os.listdir(rdir) if os.path.isdir(rdir) else []):
         if f.lower().endswith((".jpg", ".jpeg", ".jpe")) and not f.startswith(".") \
-                and not fw_logo_number(f):
+                and not fw_logo_number(f) and not is_splash_name(f):
             notes.append(f"radio/{f} is not a station logo name; the radio will list it in report.txt")
 
     if project:
@@ -1378,13 +1496,26 @@ def _read_text(path, limit=256 * 1024):
     return t[1:] if t.startswith("\ufeff") else t
 
 
+def _read_config(path):
+    """config.txt as text, "" if missing.  Latin-1 is accepted, as the radio does."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(256 * 1024)
+    except OSError:
+        return ""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
 def read_stick(root):
     """What is on a stick, read with the radio's rules.
     -> {'stations': [(name, url)], 'logos': {n: path}, 'settings': {...},
-        'wifi_ssid': str or None, 'report': text or None, 'project': bool}"""
+        'wifi_ssid': str or None, 'report': text or None, 'splash': path or None, 'project': bool}"""
     rdir = os.path.join(root, "radio")
     out = {"stations": [], "logos": {}, "settings": {}, "wifi_ssid": None, "report": None,
-           "project": os.path.exists(os.path.join(root, "p4radio", "library.csv"))}
+           "splash": None, "project": os.path.exists(os.path.join(root, "p4radio", "library.csv"))}
     t = _read_text(os.path.join(rdir, "stations.txt"))
     for ln in (t or "").splitlines():
         ln = ln.strip()
@@ -1402,8 +1533,9 @@ def read_stick(root):
             n = fw_logo_number(f)
             if n and not f.startswith(".") and n not in out["logos"]:
                 out["logos"][n] = os.path.join(rdir, f)
-    t = _read_text(os.path.join(rdir, "config.txt"))
-    for ln in (t or "").splitlines():
+            elif is_splash_name(f) and out["splash"] is None:
+                out["splash"] = os.path.join(rdir, f)
+    for ln in _read_config(os.path.join(rdir, "config.txt")).splitlines():
         key, eq, value = ln.split("#", 1)[0].partition("=")
         key, value = key.strip().lower(), value.strip()
         if not eq:
@@ -1414,6 +1546,13 @@ def read_stick(root):
             out["settings"]["eq"] = value.lower()
         elif key == "brightness" and value.isdigit() and 20 <= int(value) <= 100:
             out["settings"]["brightness"] = int(value)
+        elif key in ("name", "jellyfin") and value:
+            try:
+                out["settings"][key] = (radio_name if key == "name" else jellyfin_server)(value)
+            except ValueError:
+                pass
+        elif key == "fm_deemphasis" and value in ("50", "75"):
+            out["settings"]["fm_deemphasis"] = int(value)
     t = _read_text(os.path.join(rdir, "wifi.txt"))
     for ln in (t or "").splitlines():
         if ln.strip() and not ln.strip().startswith("#"):
@@ -1457,6 +1596,24 @@ def store_logo(data, logo_dir):
     return os.path.abspath(path)
 
 
+def keep_splash(cfg, data, logo_dir):
+    """Remembers a start-up picture in cfg (a copy is kept with the logos)."""
+    cfg["splash"] = store_logo(render_splash(data), logo_dir)
+
+
+def load_splash(cfg):
+    """The remembered start-up picture for write_stick(): bytes, b"" when it was
+    taken away, None when there never was one."""
+    path = cfg.get("splash")
+    if not path:
+        return None if path is None else b""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 # --------------------------------------------------------------------------
 # music on the stick (the radio reads music/ in place; p4-radio main/library.c)
 # --------------------------------------------------------------------------
@@ -1468,7 +1625,8 @@ FW_MUSIC_FOLDERS = 1000
 FW_COVER_MAX = 2 * 1024 * 1024
 FW_COVER_DIM = 1600
 MUSIC_COVERS = ("cover", "folder", "front")          # .jpg next to the songs; first found wins
-OTHER_AUDIO = (".flac", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aif",
+SONGS = (".mp3", ".flac")                            # what the radio plays from music/
+OTHER_AUDIO = (".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aif",
                ".aiff", ".ape", ".alac", ".mp4", ".mpc", ".wv", ".dsf")
 _FAT_BAD = re.compile(r'[\x00-\x1f"*/:<>?\\|\x7f]')
 _FAT_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} \
@@ -1568,6 +1726,66 @@ def mp3_art_problem(head):
     return None
 
 
+def _flac_start(head):
+    """Bytes of an ID3v2 tag in front of "fLaC" (some taggers add one)."""
+    if len(head) < 10 or head[:3] != b"ID3":
+        return 0
+    size = (head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9]
+    return 10 + size + (10 if head[5] & 0x10 else 0)
+
+
+def flac_problem(data):
+    """Why the radio can't play this FLAC (from its first bytes), or None."""
+    d = data[_flac_start(data):][:42]
+    if len(d) < 42 or d[:4] != b"fLaC" or d[4] & 0x7F != 0:
+        return "not a FLAC file the radio can read"
+    v = int.from_bytes(d[18:26], "big")
+    rate, channels, bits = v >> 44, ((v >> 41) & 7) + 1, ((v >> 36) & 31) + 1
+    if rate == 0:
+        return "not a FLAC file the radio can read"
+    if channels > 2:
+        return f"the radio can't play FLAC with {channels} channels"
+    if bits not in (16, 24):
+        return f"the radio can't play {bits}-bit FLAC"
+    if rate > 192000:
+        return f"the radio can't play FLAC at {rate / 1000:g} kHz"
+    return None
+
+
+def _flac_file_problem(path):
+    try:
+        with open(path, "rb") as f:
+            f.seek(_flac_start(f.read(10)))
+            return flac_problem(f.read(42))
+    except OSError as e:
+        return f"can't be read ({e.strerror})"
+
+
+def flac_art_problem(head):
+    """As mp3_art_problem(), for a FLAC's PICTURE blocks.  The radio takes the
+    front cover if it is a JPEG, else the first JPEG."""
+    pos = _flac_start(head) + 4
+    front = first = other = None
+    while pos + 4 <= len(head):
+        kind, size = head[pos], int.from_bytes(head[pos + 1:pos + 4], "big")
+        b = head[pos + 4:pos + 4 + size]
+        if kind & 0x7F == 6 and len(b) >= 32:
+            i = 8 + int.from_bytes(b[4:8], "big")                  # type, mime
+            i += 4 + int.from_bytes(b[i:i + 4], "big") + 16        # description, size and colours
+            pic = (b[i + 4:], int.from_bytes(b[i:i + 4], "big"))
+            if pic[0][:2] != b"\xff\xd8":
+                other = other or pic
+            elif int.from_bytes(b[:4], "big") == 3:
+                front = front or pic
+            else:
+                first = first or pic
+        if kind & 0x80:
+            break
+        pos += 4 + size
+    pic = front or first or other
+    return jpeg_problem(*pic) if pic else None
+
+
 def _cover_ok(path):
     try:
         with open(path, "rb") as f:
@@ -1617,7 +1835,7 @@ def music_plan(sources, root):
         for d, dirs, files in os.walk(mdir):
             dirs[:] = [x for x in dirs if not x.startswith(".")]
             for f in files:
-                if f.lower().endswith(".mp3") and not f.startswith("."):
+                if f.lower().endswith(SONGS) and not f.startswith("."):
                     try:
                         size = os.path.getsize(os.path.join(d, f))
                     except OSError:
@@ -1674,8 +1892,12 @@ def music_plan(sources, root):
         name = parts[-1]
         low = name.lower()
         stem, _, ext = low.rpartition(".")
-        if low.endswith(".mp3"):
-            add(path, parts, "track")
+        if low.endswith(SONGS):
+            why = _flac_file_problem(path) if low.endswith(".flac") else None
+            if why:
+                skipped.append((path, why))
+            else:
+                add(path, parts, "track")
         elif stem in MUSIC_COVERS and ext in ("jpg", "jpeg", "png"):
             # keep the radio's file name (cover.jpg ...); a PNG becomes a JPEG
             parts = parts[:-1] + [f"{stem}.jpg"]
@@ -1762,8 +1984,10 @@ def music_copy(plan, root, progress=None, cancelled=lambda: False):
                         chunk = fi.read(2 * 1024 * 1024 if first else 1024 * 1024)
                         if not chunk:
                             break
-                        if first and it["kind"] == "track" and mp3_art_problem(chunk):
-                            out["art_problems"] += 1
+                        if first and it["kind"] == "track":
+                            art = flac_art_problem if it["rel"].lower().endswith(".flac") else mp3_art_problem
+                            if art(chunk):
+                                out["art_problems"] += 1
                         first = False
                         fo.write(chunk)
                         done += len(chunk)
@@ -1809,14 +2033,14 @@ def music_summary(root):
             for d, dirs, files in os.walk(p):
                 dirs[:] = [x for x in dirs if not x.startswith(".")]
                 for f in files:
-                    if f.lower().endswith(".mp3") and not f.startswith("."):
+                    if f.lower().endswith(SONGS) and not f.startswith("."):
                         n += 1
                     try:
                         b += os.path.getsize(os.path.join(d, f))
                     except OSError:
                         pass
             out["folders"].append({"name": e, "songs": n, "bytes": b})
-        elif e.lower().endswith(".mp3"):
+        elif e.lower().endswith(SONGS):
             loose["songs"] += 1
             loose["bytes"] += os.path.getsize(p)
     if loose["songs"]:
@@ -1831,7 +2055,7 @@ def music_remove(root, name):
     mdir = os.path.realpath(os.path.join(root, "music"))
     if name == "":
         for e in os.listdir(mdir):
-            if e.lower().endswith(".mp3") and os.path.isfile(os.path.join(mdir, e)):
+            if e.lower().endswith(SONGS) and os.path.isfile(os.path.join(mdir, e)):
                 os.remove(os.path.join(mdir, e))
         return
     target = os.path.realpath(os.path.join(mdir, name))
@@ -1868,7 +2092,7 @@ def cmd_music(a):
     for where, n in sorted(plan["elsewhere"].items()):
         print(f"  {n} song(s) already on the stick in {'music/' + where if where else 'music/'}: not copied again")
     for ext, n in sorted(plan["left_out"].items()):
-        print(f"  left out: {n} {ext} file(s) (the radio plays MP3 only)")
+        print(f"  left out: {n} {ext} file(s) (the radio plays MP3 and FLAC only)")
     for src, why in plan["skipped"]:
         print(f"  skipped: {src}: {why}")
     for src, rel in plan["renamed"][:20]:
@@ -1928,12 +2152,28 @@ def cmd_stick(a):
         settings["eq"] = a.eq
     if a.brightness is not None:
         settings["brightness"] = a.brightness
+    for key in ("name", "jellyfin", "fm_deemphasis"):
+        if getattr(a, key) is not None:
+            settings[key] = getattr(a, key)
     try:
         config_text(settings)
     except ValueError as e:
         raise SystemExit(str(e))
-    if settings != cfg.get("settings", {}) and not a.dry_run:
+    splash = load_splash(cfg)
+    if a.no_splash:
+        splash = b""
+    elif a.splash:
+        try:
+            with open(a.splash, "rb") as f:
+                splash = render_splash(f.read())
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"{a.splash}: {e}")
+    if not a.dry_run and (settings != cfg.get("settings", {}) or a.splash or a.no_splash):
         cfg["settings"] = settings
+        if a.no_splash:
+            cfg["splash"] = ""
+        elif a.splash:
+            keep_splash(cfg, splash, os.path.join(os.path.dirname(os.path.abspath(a.library)), "logos"))
         save_cfg(a.config, cfg)
 
     wifi = None
@@ -1954,7 +2194,7 @@ def cmd_stick(a):
     logos = None if a.no_logos else write_logos(out_rows, a.size, a.bg)
 
     res = write_stick(a.mount, out_rows, settings=settings, wifi=wifi, wifi_remove=a.no_wifi,
-                      logos=logos, project=(a.library, a.config), dry_run=a.dry_run)
+                      logos=logos, splash=splash, project=(a.library, a.config), dry_run=a.dry_run)
     what = "would write" if a.dry_run else "wrote"
     print(f"{what} {res['stations']} stations" +
           (f", {res['logos']} logos" if res["logos"] is not None else "") +
@@ -2518,6 +2758,12 @@ def main():
     s.add_argument("--timezone", help="Europe/London, local, or a POSIX TZ string (remembered)")
     s.add_argument("--eq", choices=EQ_PRESETS, help="EQ preset (remembered)")
     s.add_argument("--brightness", type=int, help="screen brightness 20-100 (remembered)")
+    s.add_argument("--name", help="the radio's name on its start-up screen (remembered; '' = none)")
+    s.add_argument("--jellyfin", metavar="URL", help="Jellyfin server, http://SERVER:8096 or auto (remembered)")
+    s.add_argument("--fm-deemphasis", type=int, choices=(50, 75), help="FM: 50 for Europe, 75 for the USA (remembered)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--splash", metavar="PICTURE", help="start-up picture, fitted to 800x480 (remembered)")
+    g.add_argument("--no-splash", action="store_true", help="take the start-up picture off the stick")
     s.add_argument("--no-logos", action="store_true", help="leave the logos on the stick alone")
     s.add_argument("--size", type=int, default=304, help="logo size, multiple of 16 (default 304)")
     s.add_argument("--bg", default="#000000", help="logo background colour")
@@ -2528,9 +2774,9 @@ def main():
     s.add_argument("--eject", action="store_true", help="eject the stick when done")
     s.set_defaults(fn=cmd_stick)
 
-    s = sp.add_parser("music", help="copy MP3 folders to music/ on the stick, or list/remove them")
+    s = sp.add_parser("music", help="copy MP3 and FLAC folders to music/ on the stick, or list/remove them")
     s.add_argument("mount")
-    s.add_argument("sources", nargs="*", help="folders or MP3 files on this computer")
+    s.add_argument("sources", nargs="*", help="folders, MP3 or FLAC files on this computer")
     s.add_argument("--to", metavar="FOLDER", help="folder in music/ to copy into (default: each source's name; '' = music/ itself)")
     s.add_argument("--remove", metavar="FOLDER", help="delete this top-level folder of music/ first")
     s.add_argument("--dry-run", action="store_true")

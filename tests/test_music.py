@@ -61,6 +61,40 @@ def song(tag=b""):
     return tag + mp3_frame() * 20
 
 
+def flac(rate=44100, channels=2, bits=16, blocks=b"", tag=b""):
+    """A FLAC file's STREAMINFO (and more metadata blocks), then filler for the audio."""
+    packed = (rate << 44) | ((channels - 1) << 41) | ((bits - 1) << 36) | 44100
+    si = (4096).to_bytes(2, "big") * 2 + b"\0" * 6 + packed.to_bytes(8, "big") + b"\0" * 16
+    return tag + b"fLaC" + bytes([0 if blocks else 0x80]) + len(si).to_bytes(3, "big") + si + blocks + b"\xff\xf8" * 500
+
+
+def flac_picture(pic, kind=3, last=True):
+    mime = b"image/png" if pic[:4] == b"\x89PNG" else b"image/jpeg"
+    body = (kind.to_bytes(4, "big") + len(mime).to_bytes(4, "big") + mime + (0).to_bytes(4, "big")
+            + b"\0" * 16 + len(pic).to_bytes(4, "big") + pic)
+    return bytes([0x80 * last | 6]) + len(body).to_bytes(3, "big") + body
+
+
+class TestFlac(unittest.TestCase):
+    def test_what_the_radio_plays(self):
+        for kw in ({}, {"rate": 192000, "bits": 24}, {"channels": 1}, {"tag": id3(b"\xff\xd8")}):
+            self.assertIsNone(P.flac_problem(flac(**kw)), kw)
+        for kw, words in (({"bits": 8}, "8-bit"), ({"channels": 6}, "6 channels"),
+                          ({"rate": 352800}, "352.8 kHz")):
+            self.assertIn(words, P.flac_problem(flac(**kw)))
+        for junk in (b"", b"OggS" + b"\0" * 100, b"fLaC"):
+            self.assertIn("not a FLAC", P.flac_problem(junk))
+
+    @unittest.skipIf(Image is None, "needs Pillow")
+    def test_embedded_picture(self):
+        self.assertIsNone(P.flac_art_problem(flac()))
+        self.assertIsNone(P.flac_art_problem(flac(blocks=flac_picture(jpeg()))))
+        self.assertEqual(P.flac_art_problem(flac(blocks=flac_picture(png()))), "PNG picture")
+        self.assertEqual(P.flac_art_problem(flac(blocks=flac_picture(jpeg(progressive=True)))), "progressive JPEG")
+        both = flac_picture(png(), last=False) + flac_picture(jpeg(), kind=4)
+        self.assertIsNone(P.flac_art_problem(flac(blocks=both)))          # the radio takes the JPEG
+
+
 class TestNames(unittest.TestCase):
     def test_fat_names(self):
         self.assertEqual(P.fat_name('AC/DC: "Live?"'), "AC_DC_ _Live__")
@@ -130,8 +164,8 @@ class TestPlanAndCopy(unittest.TestCase):
             self.put("Abba/Live/AC:DC?.mp3", song())                     # renamed
         self.put("Abba/Live/notes.txt", b"x")                            # ignored
         self.put("Abba/Live/hidden/.secret.mp3", song())                 # hidden: ignored
-        self.put("Other/a.flac", b"f")
-        self.put("Other/b.FLAC", b"f")
+        self.put("Other/a.ogg", b"f")
+        self.put("Other/b.OGG", b"f")
         self.put("Other/c.m4a", b"m")
         deep = "/".join(f"d{i}" for i in range(9))                       # Albums + 9 = 10 levels
         self.put(f"{deep}/too deep.mp3", song())
@@ -145,7 +179,7 @@ class TestPlanAndCopy(unittest.TestCase):
         self.assertEqual(by["Albums/Abba/Live/front.jpg"]["action"], "cover")
         if odd:
             self.assertIn("Albums/Abba/Live/AC_DC_.mp3", by)
-        self.assertEqual(plan["left_out"], {".flac": 2, ".m4a": 1})
+        self.assertEqual(plan["left_out"], {".ogg": 2, ".m4a": 1})
         self.assertEqual([w for _, w in plan["skipped"]], ["more than 8 folders deep"])
         longrel = [r for r in by if r.startswith("Albums/Long/")][0]
         self.assertLessEqual(len(longrel.encode()), P.FW_MUSIC_PATH_MAX)
@@ -176,6 +210,30 @@ class TestPlanAndCopy(unittest.TestCase):
             P.music_remove(self.stick, "../stick")
         P.music_remove(self.stick, "Albums")
         self.assertEqual(P.music_summary(self.stick)["songs"], 0)
+
+    def test_flac_songs(self):
+        self.put("CD/01.flac", flac(blocks=flac_picture(png())))
+        self.put("CD/02.FLAC", flac(rate=96000, bits=24))
+        self.put("CD/surround.flac", flac(channels=6))
+        self.put("CD/broken.flac", b"f")
+        plan = P.music_plan([self.src], self.stick)
+        self.assertEqual([i["rel"] for i in plan["items"]], ["Albums/CD/01.flac", "Albums/CD/02.FLAC"])
+        self.assertEqual((plan["tracks_new"], plan["left_out"]), (2, {}))
+        self.assertEqual({os.path.basename(s): why for s, why in plan["skipped"]},
+                         {"surround.flac": "the radio can't play FLAC with 6 channels",
+                          "broken.flac": "not a FLAC file the radio can read"})
+        res = P.music_copy(plan, self.stick)
+        self.assertEqual((res["copied"], res["art_problems"]), (2, 1))
+        self.assertEqual(P.music_summary(self.stick)["songs"], 2)
+        plan = P.music_plan([{"path": self.src, "dest": "Again"}], self.stick)
+        self.assertEqual({i["action"] for i in plan["items"]}, {"elsewhere"})
+        P.music_copy(P.music_plan([{"path": os.path.join(self.src, "CD", "01.flac"), "dest": ""}],
+                                  os.path.join(self.tmp, "stick")), self.stick)
+        with open(os.path.join(self.stick, "music", "loose.flac"), "wb") as f:
+            f.write(flac())
+        self.assertEqual(P.music_summary(self.stick)["folders"][0]["name"], "")
+        P.music_remove(self.stick, "")
+        self.assertNotIn("loose.flac", self.stick_files())
 
     def test_destinations_and_collisions(self):
         root = os.path.join(self.tmp, "Music")
@@ -247,7 +305,11 @@ class TestMusicApi(unittest.TestCase):
     def test_music_api(self):
         call, stick = self.g.call, self.g.stick
         st, fs = call("/api/fs?path=" + os.path.join(self.src, "Album"))
-        self.assertEqual((st, fs["mp3"], fs["parent"]), (200, 3, self.src))
+        self.assertEqual((st, fs["songs"], fs["parent"]), (200, 3, self.src))
+        with open(os.path.join(self.src, "x.flac"), "wb") as f:
+            f.write(flac())
+        self.assertEqual(call("/api/fs?path=" + self.src)[1]["songs"], 1)
+        os.remove(os.path.join(self.src, "x.flac"))
         self.assertEqual(call("/api/fs?path=/no/such/place")[0], 400)
         st, m = call("/api/music?mount=" + stick)
         self.assertEqual((m["songs"], m["sources"]), (0, []))

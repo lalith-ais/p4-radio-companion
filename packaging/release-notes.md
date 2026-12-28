@@ -1,7 +1,7 @@
 **P4 Radio Setup** prepares the USB stick of the ESP32-P4 internet radio
 ([p4-radio](https://github.com/lalith-ais/p4-radio)): find, listen to and test
-stations, arrange them with their logos, set WiFi, time zone, EQ and brightness,
-and copy MP3 music. Plug the stick into the radio and it sets itself up, even
+stations, arrange them with their logos, set WiFi, time zone, EQ, brightness
+and a personal start-up screen, and copy MP3 and FLAC music. Plug the stick into the radio and it sets itself up, even
 after its flash was wiped.
 
 ## Download
@@ -26,10 +26,12 @@ It opens the setup page in your web browser and shows a small window; click
 - **My stations**: reorder, switch on/off, rename, logos, test with
   plain-language results.
 - **Settings**: WiFi (2.4 GHz networks, password never saved on the computer),
-  time zone by place, EQ, brightness.
-- **Music**: copy MP3 folders, skipping songs already on the stick; folder
+  time zone by place, EQ, brightness. New in 0.3.0: the radio's name and picture
+  on its start-up screen, the Jellyfin server and the FM region (Europe or USA).
+  Settings and comments added to `config.txt` by hand are now kept.
+- **Music**: copy MP3 and (new in 0.3.0) FLAC folders, skipping songs already on the stick; folder
   pictures converted when the radio can't show them.
-- **DAB logos** (new in 0.2.0, radios with the DAB module): reads the list of
+- **DAB logos** (radios with the DAB module): reads the list of
   DAB stations the radio puts on the stick, finds each station's logo through
   RadioDNS, and puts the logos on the stick; drop a picture on a station to use
   your own. The radio copies them without restarting.

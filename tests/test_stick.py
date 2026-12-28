@@ -158,6 +158,18 @@ class TestCleaning(unittest.TestCase):
             with self.assertRaises(ValueError):
                 P.config_text(bad)
 
+    def test_config_name_jellyfin_fm(self):
+        t = P.config_text({"name": "Ruwan's Radio", "jellyfin": "http://192.168.1.20:8096",
+                           "fm_deemphasis": 75})
+        for line in ("name = Ruwan's Radio\n", "jellyfin = http://192.168.1.20:8096\n", "fm_deemphasis = 75\n"):
+            self.assertIn(line, t)
+        self.assertIn("jellyfin = auto\n", P.config_text({"jellyfin": "AUTO"}))
+        P.config_text({"name": "é" * 20})                            # 40 bytes: the most the radio takes
+        for bad in ({"name": "é" * 21}, {"name": "a#b"}, {"name": "a\nb"}, {"jellyfin": "192.168.1.20"},
+                    {"jellyfin": "http://x y"}, {"jellyfin": "http://" + "x" * 57}, {"fm_deemphasis": 60}):
+            with self.assertRaises(ValueError, msg=bad):
+                P.config_text(bad)
+
     def test_logo_numbers(self):
         for name, n in (("1.jpg", 1), ("13.JPE", 13), ("01.jpeg", 1), ("255.jpg", 255),
                         ("256.jpg", 0), ("0.jpg", 0), ("1.png", 0), ("cover.jpg", 0),
@@ -210,6 +222,57 @@ class TestStick(Base):
         self.assertTrue(self.write(rows, settings={"eq": "flat"})["changed"])
         self.assertEqual(self.write(rows, settings={"eq": "flat"})["changed"], [])
 
+    def old_config(self, text):
+        os.makedirs(self.radio, exist_ok=True)
+        with open(os.path.join(self.radio, "config.txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_config_lines_it_does_not_set_are_kept(self):
+        self.old_config("# Made for Ruwan\nname = Ruwan's Radio   # hello\nEQ = bass\n"
+                        "jellyfin = http://10.0.0.2:8096\nfuture_key = 7\n")
+        rows = [row("A", "http://x.com/a")]
+        self.write(rows, settings={"eq": "voice"})
+        with open(os.path.join(self.radio, "config.txt"), encoding="utf-8") as f:
+            self.assertIn("# Made for Ruwan\n", f.read())
+        fw = FwParser.run(self.radio)
+        self.assertEqual(fw["C"], {"eq": "voice", "name": "Ruwan's Radio",
+                                   "jellyfin": "http://10.0.0.2:8096", "future_key": "7"})
+        self.assertEqual(self.write(rows, settings={"eq": "voice"})["changed"], [])
+
+    def test_config_new_value_replaces_the_line_on_the_stick(self):
+        self.old_config("name = Old\nfuture_key = 7\n")
+        self.write([row("A", "http://x.com/a")], settings={"name": "New"})
+        self.assertEqual(FwParser.run(self.radio)["C"], {"name": "New", "future_key": "7"})
+
+    def test_config_cleared_value_is_taken_off_the_stick(self):
+        rows = [row("A", "http://x.com/a")]
+        self.old_config("name = Old\nfuture_key = 7\n")
+        self.write(rows, settings={"name": ""})
+        self.assertEqual(FwParser.run(self.radio)["C"], {"future_key": "7"})
+        self.old_config("name = Old\n")
+        self.write(rows, settings={"name": ""})                      # nothing left to say: no file
+        self.assertNotIn("config.txt", self.ls())
+
+    def test_config_never_larger_than_the_radio_reads(self):
+        self.old_config("# " + "x" * 80 + "\n" + ("# " + "y" * 80 + "\n") * 48 + "name = Old\n")
+        self.write([row("A", "http://x.com/a")],
+                   settings={"timezone": "GMT0BST,M3.5.0/1,M10.5.0", "eq": "bass", "brightness": 80})
+        self.assertLessEqual(os.path.getsize(os.path.join(self.radio, "config.txt")), 4096)
+        self.assertEqual(FwParser.run(self.radio)["C"]["name"], "Old")
+
+    def test_read_stick_gives_name_jellyfin_and_fm(self):
+        self.old_config("name = Ruwan's Radio\njellyfin = http://10.0.0.2:8096\nfm_deemphasis = 75\n")
+        self.assertEqual(P.read_stick(self.stick)["settings"],
+                         {"name": "Ruwan's Radio", "jellyfin": "http://10.0.0.2:8096", "fm_deemphasis": 75})
+
+    def test_config_in_latin_1_is_kept_readable(self):
+        os.makedirs(self.radio)
+        with open(os.path.join(self.radio, "config.txt"), "wb") as f:
+            f.write("name = Zoé\n".encode("latin-1"))
+        self.assertEqual(P.read_stick(self.stick)["settings"], {"name": "Zoé"})
+        self.write([row("A", "http://x.com/a")], settings={"eq": "bass"})
+        self.assertEqual(FwParser.run(self.radio)["C"], {"eq": "bass", "name": "Zoé"})
+
     def test_wifi_left_alone_or_removed(self):
         rows = [row("A", "http://x.com/a")]
         self.write(rows, wifi=("Home", "secret123"))
@@ -234,6 +297,93 @@ class TestStick(Base):
         open(os.path.join(self.radio, "stations.txt.p4tmp"), "w").close()
         self.write([row("A", "http://x.com/a")])
         self.assertEqual(self.ls(), ["stations.txt"])
+
+
+@unittest.skipIf(Image is None, "needs Pillow")
+class TestSplash(Base):
+    ROWS = [row("A", "http://x.com/a")]
+
+    def pic(self, size, fmt="PNG", noise=False, **kw):
+        im = Image.effect_noise(size, 120).convert("RGB") if noise else Image.new("RGB", size, (20, 90, 160))
+        b = io.BytesIO()
+        im.save(b, fmt, **kw)
+        return b.getvalue()
+
+    def test_fitted_to_the_screen_as_baseline_jpeg(self):
+        for size, want in (((1600, 1200), (640, 480)), ((3000, 1000), (800, 267)), ((200, 100), (200, 100))):
+            data = P.render_splash(self.pic(size))
+            self.assertIsNone(P.jpeg_problem(data))
+            self.assertEqual(Image.open(io.BytesIO(data)).size, want)
+        self.assertIsNone(P.jpeg_problem(P.render_splash(self.pic((640, 400), "JPEG", progressive=True))))
+
+    def test_always_small_enough_for_the_radio(self):
+        data = P.render_splash(self.pic((1600, 960), noise=True))
+        self.assertLessEqual(len(data), P.FW_LOGO_MAX)
+
+    def test_a_picture_the_radio_takes_is_not_touched(self):
+        data = self.pic((800, 400), "JPEG", subsampling=2)
+        self.assertEqual(P.render_splash(data), data)
+
+    def test_not_a_picture(self):
+        with self.assertRaises(ValueError):
+            P.render_splash(b"hello")
+
+    def test_written_replaced_left_alone_and_removed(self):
+        data = self.pic((800, 400), "JPEG")
+        os.makedirs(self.radio)
+        with open(os.path.join(self.radio, "splash.jpeg"), "wb") as f:
+            f.write(b"old")
+        res = self.write(self.ROWS, splash=data)
+        self.assertEqual(self.ls(), ["splash.jpg", "stations.txt"])   # not two start-up pictures
+        self.assertFalse([n for n in res["notes"] if "splash" in n])  # the radio knows this name
+        self.assertEqual(self.write(self.ROWS, splash=data)["changed"], [])
+        self.write(self.ROWS)                                         # none given: left alone
+        self.assertIn("splash.jpg", self.ls())
+        self.assertEqual(P.read_stick(self.stick)["splash"], os.path.join(self.radio, "splash.jpg"))
+        self.write(self.ROWS, splash=b"", dry_run=True)
+        self.assertIn("splash.jpg", self.ls())
+        self.write(self.ROWS, splash=b"")
+        self.assertNotIn("splash.jpg", self.ls())
+
+
+@unittest.skipIf(Image is None, "needs Pillow")
+class TestCommandLine(Base):
+    def run_cli(self, *args, ok=True):
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "p4radio.py"), *args],
+                           capture_output=True, text=True, cwd=self.tmp)
+        self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def test_personal_settings_and_splash_are_remembered(self):
+        P.save_lib(os.path.join(self.tmp, "library.csv"), [row("A", "http://x.com/a")])
+        pic = os.path.join(self.tmp, "hello.png")
+        Image.new("RGB", (1600, 960), (20, 90, 160)).save(pic)
+        self.run_cli("stick", self.stick, "--force", "--name", "Ruwan's Radio", "--jellyfin", "auto",
+                     "--fm-deemphasis", "75", "--splash", pic)
+        want = {"name": "Ruwan's Radio", "jellyfin": "auto", "fm_deemphasis": "75"}
+        self.assertEqual(FwParser.run(self.radio)["C"], want)
+        with Image.open(os.path.join(self.radio, "splash.jpg")) as im:
+            self.assertEqual(im.size, (800, 480))
+        os.remove(pic)                                                # a copy was kept
+        shutil.rmtree(self.radio)
+        self.run_cli("stick", self.stick, "--force")                  # another stick, nothing repeated
+        self.assertEqual(FwParser.run(self.radio)["C"], want)
+        self.assertIn("splash.jpg", self.ls())
+        self.run_cli("stick", self.stick, "--force", "--no-splash", "--name", "")
+        self.assertNotIn("splash.jpg", self.ls())
+        self.assertNotIn("name", FwParser.run(self.radio)["C"])
+        self.assertIn("SERVER:8096", self.run_cli("stick", self.stick, "--force", "--jellyfin", "nas", ok=False))
+
+    def test_import_takes_the_splash_from_the_stick(self):
+        data = io.BytesIO()
+        Image.new("RGB", (800, 400), (1, 2, 3)).save(data, "JPEG")
+        self.write([row("A", "http://x.com/a")], settings={"name": "Hers"}, splash=data.getvalue())
+        self.run_cli("import", self.stick)
+        shutil.rmtree(self.radio)
+        self.run_cli("stick", self.stick, "--force", "--include-untested")
+        with open(os.path.join(self.radio, "splash.jpg"), "rb") as f:
+            self.assertEqual(f.read(), data.getvalue())
+        self.assertEqual(FwParser.run(self.radio)["C"], {"name": "Hers"})
 
 
 @unittest.skipIf(Image is None, "needs Pillow")

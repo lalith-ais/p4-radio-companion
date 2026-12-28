@@ -172,6 +172,9 @@ select.t { appearance: auto; }
 .set-grid .lab { color: var(--muted); }
 .bright { display: flex; gap: 12px; align-items: center; }
 .bright input[type=range] { flex: 1; max-width: 320px; }
+.splash { width: 300px; aspect-ratio: 5 / 3; background: #000; color: #9aa; border: 1px solid var(--line); border-radius: 8px;
+          display: grid; place-items: center; text-align: center; font-size: 13px; cursor: pointer; overflow: hidden; }
+.splash img { max-width: 100%; max-height: 100%; }
 h3.card-h { margin: 0 0 6px; font-size: 16px; }
 
 /* music */
@@ -338,11 +341,32 @@ h3.card-h { margin: 0 0 6px; font-size: 16px; }
       <p class="small muted" style="margin:14px 0 0">The radio applies a setting when it differs from what the stick said last time,
         so a change made on the radio's screen afterwards stays until you change it here.</p>
     </div>
+    <div class="card">
+      <h3 class="card-h">Start-up screen, Jellyfin and FM</h3>
+      <div class="set-grid">
+        <label class="lab" for="rname">Radio's name</label>
+        <div><input class="t" id="rname" autocomplete="off" placeholder="Ruwan's Radio">
+          <div class="hint">Shown while the radio starts. Up to 40 Latin or Greek letters.</div></div>
+        <span class="lab">Start-up picture</span>
+        <div><div class="splash" id="splash" title="Click or drop a picture"></div>
+          <input type="file" id="splashfile" accept="image/*" hidden>
+          <div class="hint" id="splashhint"></div>
+          <button type="button" class="btn" id="splashclear" style="margin-top:6px">Remove the picture</button></div>
+        <label class="lab" for="jf">Jellyfin server</label>
+        <div><input class="t" id="jf" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.20:8096">
+          <div class="hint">Type <b>auto</b> to let the radio look for it. Empty: leave as it is.</div></div>
+        <label class="lab" for="fmde">FM region</label>
+        <select class="t" id="fmde"><option value="">Leave as it is</option>
+          <option value="50">UK and Europe (50 µs)</option><option value="75">USA (75 µs)</option></select>
+      </div>
+      <p class="small muted" style="margin:14px 0 0">A radio that already has a name or picture keeps it when it is removed here;
+        a new one replaces it.</p>
+    </div>
   </section>
 
   <section id="music">
     <h2>Music</h2>
-    <p class="lead">MP3 songs on the stick play from the radio's USB tab, browsed by folder. They are read from
+    <p class="lead">MP3 and FLAC songs on the stick play from the radio's USB tab, browsed by folder. They are read from
       the stick, so leave it in the radio. This is optional and separate from writing the stations.</p>
     <div id="musicbox"></div>
   </section>
@@ -429,7 +453,7 @@ async function api(path, body, raw) {
   return j;
 }
 function take(state) {
-  if (state && state.rows) { S.rows = state.rows; S.limits = state.limits; S.settings = state.settings; S.project = state.project; S.wifi = state.wifi; }
+  if (state && state.rows) { S.rows = state.rows; S.limits = state.limits; S.settings = state.settings; S.splash = state.splash; S.project = state.project; S.wifi = state.wifi; }
   watchTests();
 }
 /* While stations are being tested (or logos fetched after adding), keep the list fresh. */
@@ -981,17 +1005,37 @@ async function renderSettings() {
   $("br").disabled = !has;
   $("br").value = has ? st.brightness : 80;
   $("brv").textContent = has ? st.brightness + "%" : "";
+  // --- name, picture, Jellyfin, FM (a field being typed in is left alone)
+  [["rname", st.name], ["jf", st.jellyfin], ["fmde", st.fm_deemphasis]].forEach(([id, v]) => {
+    if (document.activeElement !== $(id)) $(id).value = v || "";
+  });
+  $("splash").innerHTML = S.splash ? `<img src="/splash?v=${S.splash}" alt="start-up picture">` : "No picture.<br>Click or drop one here";
+  $("splashclear").style.display = S.splash ? "" : "none";
 }
+async function uploadSplash(file) {
+  const h = $("splashhint"); h.className = "hint"; h.textContent = "Preparing the picture…";
+  try { take(await api("splash/upload", await file.arrayBuffer(), true)); saved(); h.textContent = ""; }
+  catch (e) { h.className = "hint bad"; h.textContent = e.message; }
+  renderSettings();
+}
+dropTarget($("splash"), uploadSplash);
+$("splash").onclick = () => { $("splashfile").value = ""; $("splashfile").click(); };
+$("splashfile").onchange = () => { const f = $("splashfile").files[0]; if (f) uploadSplash(f); };
+$("splashclear").onclick = async () => {
+  try { take(await api("splash/clear", {})); saved(); } catch (e) { alert(e.message); }
+  renderSettings();
+};
 async function saveSettings() {
   const tzv = $("tz").value, st = S.settings || {};
-  const body = { eq: $("eq").value || null, brightness: $("brkeep").checked ? null : +$("br").value };
+  const body = { eq: $("eq").value || null, brightness: $("brkeep").checked ? null : +$("br").value,
+    name: $("rname").value, jellyfin: $("jf").value, fm_deemphasis: $("fmde").value };
   if (tzv === "__stick") body.timezone = st.timezone;
   else body.tz_name = tzv || null;
   saved("Saving…");
-  try { take(await api("settings", body)); saved(); } catch (e) { saved(""); alert(e.message); }
+  try { take(await api("settings", body)); saved(); } catch (e) { saved(""); alert(e.message); return; }
   renderSettings();
 }
-["tz", "eq"].forEach((id) => $(id).onchange = saveSettings);
+["tz", "eq", "rname", "jf", "fmde"].forEach((id) => $(id).onchange = saveSettings);
 $("brkeep").onchange = () => { $("br").disabled = $("brkeep").checked; saveSettings(); };
 $("br").oninput = () => { $("brv").textContent = $("br").value + "%"; };
 $("br").onchange = saveSettings;
@@ -1070,7 +1114,7 @@ function renderMusic() {
       <p class="small muted" style="margin:10px 0 0">${m.songs} song${m.songs === 1 ? "" : "s"}, ${MB(m.bytes)}; ${MB(m.free)} free.</p></div>
     <div class="card"><h3 class="card-h">Copy music from this computer</h3>
       <p class="small muted" style="margin:0 0 6px">Each folder goes into a folder on the stick (you can change its name), with its
-        sub-folders. Only MP3 songs are copied, with cover.jpg / folder.jpg pictures. Songs already anywhere on the stick
+        sub-folders. Only MP3 and FLAC songs are copied, with cover.jpg / folder.jpg pictures. Songs already anywhere on the stick
         are skipped, so copying again only adds what is new.</p>
       ${srcs}
       <div class="row" style="margin-top:10px">
@@ -1107,7 +1151,7 @@ function planBlock() {
   const out = Object.entries(p.left_out).map(([e, k]) => `${k} ${e.slice(1).toUpperCase()}`).join(", ");
   const lines = [];
   away.forEach(([w, k]) => lines.push(`${k} song${k > 1 ? "s are" : " is"} already on the stick in ${w ? `“${esc(w)}”` : "music/"} and won't be copied again.`));
-  if (out) lines.push(`Left out: ${out} file${Object.values(p.left_out).reduce((a, b) => a + b, 0) > 1 ? "s" : ""} — the radio plays MP3 only.`);
+  if (out) lines.push(`Left out: ${out} file${Object.values(p.left_out).reduce((a, b) => a + b, 0) > 1 ? "s" : ""} — the radio plays MP3 and FLAC only.`);
   if (c.cover) lines.push(`${c.cover} folder picture${c.cover > 1 ? "s are" : " is"} converted so the radio can show ${c.cover > 1 ? "them" : "it"}.`);
   if (p.renamed_total) lines.push(`${p.renamed_total} name${p.renamed_total > 1 ? "s" : ""} changed slightly for the stick (characters it can't store, or too long): `
     + p.renamed.slice(0, 3).map(([a, b]) => `${esc(a)} → ${esc(b.split("/").pop())}`).join("; ") + (p.renamed_total > 3 ? "; …" : "") + ".");
@@ -1158,7 +1202,7 @@ async function openFs(path) {
   $("fslist").innerHTML = (FS.parent ? `<button type="button" class="fs-item" data-fs="${esc(FS.parent)}">⬑ Up one folder</button>` : "")
     + (FS.dirs.length ? FS.dirs.map((d) => `<button type="button" class="fs-item" data-fs="${esc(d.path)}">📁 ${esc(d.name)}</button>`).join("")
                       : `<div class="muted small" style="padding:10px 12px">No folders in here.</div>`);
-  $("fsinfo").textContent = FS.mp3 ? `${FS.mp3} MP3 song${FS.mp3 > 1 ? "s" : ""} in this folder` : "No MP3 songs directly in this folder (there may be some in its sub-folders).";
+  $("fsinfo").textContent = FS.songs ? `${FS.songs} song${FS.songs > 1 ? "s" : ""} in this folder` : "No MP3 or FLAC songs directly in this folder (there may be some in its sub-folders).";
   document.querySelectorAll("#fsdlg [data-fs]").forEach((b) => b.onclick = () => openFs(b.dataset.fs));
   if (!$("fsdlg").open) $("fsdlg").showModal();
   $("fslist").scrollTop = 0;
@@ -1175,7 +1219,9 @@ function renderWrite() {
   const logos = on.filter((r) => r.logo).length;
   const fail = on.filter((r) => r.status === "FAIL"), untested = on.filter((r) => !r.status);
   const st = S.settings || {};
-  const set = [st.timezone && `time zone ${st.tz_name ? st.tz_name.replace(/_/g, " ") : st.timezone}`, st.eq && `EQ ${EQ_NAMES[st.eq] || st.eq}`, st.brightness && `brightness ${st.brightness}%`].filter(Boolean).join(", ");
+  const set = [st.timezone && `time zone ${st.tz_name ? st.tz_name.replace(/_/g, " ") : st.timezone}`, st.eq && `EQ ${EQ_NAMES[st.eq] || st.eq}`, st.brightness && `brightness ${st.brightness}%`,
+    st.name && `name “${esc(st.name)}”`, S.splash && "start-up picture", st.jellyfin && `Jellyfin ${esc(st.jellyfin)}`,
+    st.fm_deemphasis && `FM ${+st.fm_deemphasis === 75 ? "USA" : "Europe"}`].filter(Boolean).join(", ");
   const j = S.job || { state: "idle" };
   const busy = j.state === "running";
   let warn = "";

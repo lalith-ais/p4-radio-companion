@@ -1,7 +1,8 @@
 # P4 Radio Setup – configurator for the ESP32-P4 internet radio
 
 Prepares the radio's USB stick: find, listen to and test stations, arrange them
-with their logos, set WiFi, time zone, EQ and brightness, and copy music. Plug
+with their logos, set WiFi, time zone, EQ, brightness and a personal start-up
+screen, and copy music. Plug
 the stick into the radio and it sets itself up, even a radio whose flash was
 wiped.
 
@@ -58,7 +59,9 @@ The page has seven steps along the top. The usual order:
    are struck through: the radio does 2.4 GHz only. The password is kept in
    memory while the program runs, never in a file on this computer. Time zone
    by place (this computer's zone first), EQ preset and screen brightness, each
-   with "leave as it is".
+   with "leave as it is". Also the radio's name and a picture for its start-up
+   screen (any picture; it is fitted to 800 x 480), the Jellyfin server, and the
+   FM region (Europe 50 µs, USA 75 µs).
 5. **Music** (optional). The music folders on the stick, with **Remove**, and
    **Copy music from this computer**: pick folders in a folder browser, choose
    the folder on the stick each goes into, **Check**, then **Copy to the
@@ -104,7 +107,8 @@ with a key that changes every run.
 ```
 radio/stations.txt     "name | url" per line, in radio order
 radio/1.jpg … N.jpg    logos, 304x304 baseline JPEG, N = station number
-radio/config.txt       timezone (POSIX), eq, brightness
+radio/config.txt       timezone (POSIX), eq, brightness, name, jellyfin, fm_deemphasis
+radio/splash.jpg       start-up picture, baseline JPEG up to 800x480 and 256 KB
 radio/wifi.txt         network name and password (only when asked for)
 radio/report.txt       written by the radio after each import
 radio/dab/services.json   the radio's DAB stations, written by the radio
@@ -112,7 +116,7 @@ radio/dab/<sid>.jpg    DAB logos, 304x304 baseline JPEG (step 6 or `p4radio.py d
 radio/dab/manual/      your own pictures for DAB stations, <sid>.<any picture type>
 radio/update.txt       written by the radio after a firmware update
 radio/firmware.bin     a firmware update, if you put one there (p4-radio README 7.2)
-music/…                MP3 songs, any folder layout, read in place by the radio
+music/…                MP3 and FLAC songs, any folder layout, read in place by the radio
 p4radio/               a copy of library.csv and p4radio.json (a backup)
 ```
 
@@ -161,6 +165,8 @@ name fragment. Run from the folder that holds `library.csv`, or pass
 ./p4radio.py stick /media/$USER/STICK                    # stations + logos
 ./p4radio.py stick /media/$USER/STICK --wifi MyNetwork   # asks for the password
 ./p4radio.py stick /media/$USER/STICK --timezone Europe/London --eq bass --brightness 70
+./p4radio.py stick /media/$USER/STICK --name "Ruwan's Radio" --splash hello.png
+./p4radio.py stick /media/$USER/STICK --jellyfin http://192.168.1.20:8096 --fm-deemphasis 75
 ./p4radio.py stick /media/$USER/STICK --dry-run          # show what would change
 ./p4radio.py stick /media/$USER/STICK --eject            # unmount and power off when done
 ```
@@ -180,7 +186,14 @@ name fragment. Run from the folder that holds `library.csv`, or pass
   radio keep the logos it already has.
 - `--timezone` takes a zone name (`Europe/London`), `local`, or a POSIX string.
   It is converted to the POSIX form the radio needs. Timezone, EQ and brightness
-  are remembered in `p4radio.json` and written to `config.txt` every time.
+  are remembered in `p4radio.json` and written to `config.txt` every time; so
+  are `--name`, `--jellyfin` and `--fm-deemphasis`.
+- Comments and settings in the stick's `config.txt` that you have not set here
+  are kept, including ones this program does not know. `--name ""` takes the
+  name off the stick.
+- `--splash` keeps a copy of the picture next to the logos and writes it as
+  `splash.jpg` every time; `--no-splash` takes it off the stick. A radio that
+  already has a name or picture keeps it until it gets a new one.
 - `wifi.txt` is written only with `--wifi` and removed with `--no-wifi`.
   Otherwise it is left as it is. It holds the password in plain text.
 - A copy of `library.csv` and `p4radio.json` goes into `p4radio/` on the stick.
@@ -198,14 +211,15 @@ name fragment. Run from the folder that holds `library.csv`, or pass
 ./p4radio.py music /media/$USER/STICK --remove Abba
 ```
 
-The radio plays MP3 files from `music/`, read in place. Copying follows its rules
+The radio plays MP3 and FLAC files from `music/`, read in place. Copying follows its rules
 (p4-radio `library.c`, `art_service.c`):
 
 - Each folder goes into a folder in `music/`: its own name by default, or the
   one given (`--to`, or the "on the stick" box on the page; empty = `music/`
   itself).
-- Only `.mp3` songs are copied; FLAC, M4A, Ogg and other formats are counted and
-  left out. `cover.jpg`, `folder.jpg` and `front.jpg` go along (a PNG becomes a
+- Only `.mp3` and `.flac` songs are copied; M4A, Ogg and other formats are
+  counted and left out. FLAC files the radio can't play are skipped with the
+  reason: only 16 and 24 bit, mono or stereo, up to 192 kHz. `cover.jpg`, `folder.jpg` and `front.jpg` go along (a PNG becomes a
   JPEG); a picture the radio can't show (progressive, over 1600 px or 2 MB) is
   converted to a baseline JPEG.
 - Names are made FAT32-safe (`"*/:<>?\|` become `_`, reserved names like `CON`
@@ -266,7 +280,8 @@ for t in test_stick test_music test_probe test_gui; do python3 tests/$t.py; done
   parser (`../p4-radio/main/station_parse.c`, or `$P4_RADIO_FW`) with gcc and
   runs it over every file it writes. Without gcc, the firmware or Pillow, those
   tests are skipped.
-- `tests/test_music.py`: music copying, including pictures in made-up ID3 tags.
+- `tests/test_music.py`: music copying, including pictures in made-up ID3 tags
+  and FLAC files.
 - `tests/test_probe.py`: `probe()` against every stream `tests/fake_icecast.py`
   serves.
 - `tests/test_gui.py`: the page's API, with a folder standing in for the stick.
